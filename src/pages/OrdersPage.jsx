@@ -282,6 +282,8 @@ export default function OrdersPage({ user }) {
   const [shipMonth, setShipMonth] = useState('') // 完成出貨（歷史）目前選的月份 'YYYY-MM'
   const [toast, setToast] = useState(null)
   const [sopOpen, setSopOpen] = useState(false) // 預排客訂 SOP（快速上手）
+  const [statsOpen, setStatsOpen] = useState(false) // 預排客訂：本月成效明細（平常收成一行）
+  const [packAreaOpen, setPackAreaOpen] = useState(false) // 表單的「包裝與理貨」：預排收起來（固定品項已帶好），已確認的單打開
   const [pendingOrderData, setPendingOrderData] = useState(null)
   const [formError, setFormError] = useState('')
   const [statusModal, setStatusModal] = useState(null) // {order, nextStatus, label}
@@ -290,6 +292,7 @@ export default function OrdersPage({ user }) {
   const [statusBarrels, setStatusBarrels] = useState('') // 排入行程：幾桶（Google 日曆標題「里仁剝皮*4桶」）
   const [prodCfg, setProdCfg] = useState({ ppb: DEFAULT_PPB, conv: DEFAULT_CONV, flavors: [...DEFAULT_MAIN, ...DEFAULT_SUB] }) // 生產排程頁的每桶幾包、包數換算、口味清單
   const submitActionRef = useRef('normal')
+  const savingRef = useRef(false) // 存檔中：連按兩次不會存成兩筆
   const [useBoxCalc, setUseBoxCalc] = useState(false)
   const [boxCountInput, setBoxCountInput] = useState('')
   // 真空袋／貼紙尺寸清單。src：configs＝已存在口味設定；legacy＝舊版存的位置；default＝還沒存過
@@ -609,9 +612,10 @@ export default function OrdersPage({ user }) {
     if (!formData.item_name.trim()) { setFormError('請選擇或輸入品項'); return }
     // 出貨日可以先空著（排好生產後，客服再到卡片按「🚚 定出貨日」）
     const pk = { ...EMPTY_PACK, ...(formData.pack || {}) }
-    if (pk.inner === '真空袋' && !pk.bagSize) { setFormError('請選空白真空袋尺寸（沒有的話按「＋ 新增／刪除尺寸」）'); return }
-    if (pk.sticker && !pk.stickerSize) { setFormError('請選貼紙尺寸'); return }
-    if (pk.sticker && !pk.stickerPrint) { setFormError('請選貼紙是「送印」還是「自印」'); return }
+    const packErr = pk.inner === '真空袋' && !pk.bagSize ? '請選空白真空袋尺寸（在「包裝與理貨」裡；沒有的話按「＋ 新增／刪除尺寸」）'
+      : pk.sticker && !pk.stickerSize ? '請選貼紙尺寸（在「包裝與理貨」裡）'
+      : pk.sticker && !pk.stickerPrint ? '請選貼紙是「送印」還是「自印」（在「包裝與理貨」裡）' : ''
+    if (packErr) { setPackAreaOpen(true); setPackOpen(true); setFormError(packErr); return } // 包材沒填好：把「包裝與理貨」打開
     const m = { ...EMPTY_MERGE, ...(formData.merge || {}) }
     if (m.on && !m.date) { setFormError('請填併櫃日期（不併櫃的話把「這批要併櫃」取消）'); return }
     if (!!formData.prodFrom !== !!formData.prodTo) { setFormError('生產區間要填開始和結束（只有一天就兩格填一樣）'); return }
@@ -626,7 +630,7 @@ export default function OrdersPage({ user }) {
       if (finalQty <= 0) { setFormError('請填寫訂購數量'); return }
     }
 
-    setPendingOrderData({
+    const data = {
       ...formData,
       quantity: finalQty,
       items_per_box: Math.round(Number(formData.items_per_box)) || 0,
@@ -644,17 +648,21 @@ export default function OrdersPage({ user }) {
       },
       item_name: formData.item_name.trim(),
       merge: m.on ? { on: true, date: m.date, time: (m.time || '').trim(), place: m.place || '' } : EMPTY_MERGE,
-    })
-    setIsConfirmOpen(true)
+    }
+    // 預排（新單、還在預排的單）：按一次就存；客戶確定時「確認訂單」視窗會再看一次。已確認的單改單：先跳確認視窗
+    if (formIsPre) executeSave(data)
+    else { setPendingOrderData(data); setIsConfirmOpen(true) }
   }
 
-  const executeSave = async () => {
-    if (!pendingOrderData) return
+  const executeSave = async (d = pendingOrderData) => {
+    if (!d || savingRef.current) return
+    savingRef.current = true
     const id = editingOrderId || `order_${Date.now()}`
     const existingOrder = orders.find(o => o.id === editingOrderId)
+    const pre = (existingOrder?.status || 'preorder') === 'preorder'
     try {
       const now = new Date().toISOString()
-      const { merge, payDate, leadDays, prodFrom, prodTo, qtyApprox, prodHint, terms, termsSave, arrive, barrels, ...data } = pendingOrderData // 併櫃、付款日、生產區間、約略數量、大概時間、結帳方式、到貨日、桶數不是資料庫欄位，放進 cs
+      const { merge, payDate, leadDays, prodFrom, prodTo, qtyApprox, prodHint, terms, termsSave, arrive, barrels, ...data } = d // 併櫃、付款日、生產區間、約略數量、大概時間、結帳方式、到貨日、桶數不是資料庫欄位，放進 cs
       const row = {
         id, ...data,
         status: existingOrder?.status || 'preorder', // 新接的單先放「預排客訂」，客服確認後才到等待排程
@@ -671,7 +679,8 @@ export default function OrdersPage({ user }) {
       if (qtyApprox) row.cs.qtyApprox = true; else delete row.cs.qtyApprox
       if (String(prodHint || '').trim()) row.cs.prodHint = String(prodHint).trim(); else delete row.cs.prodHint
       if (Number(barrels) > 0) row.cs.barrels = Number(barrels); else delete row.cs.barrels // 桶數（沒填＝自動算）
-      const termsEff = terms || termsOf(data.customer_name) // 這張單的結帳方式（沒選就是客戶平常的）
+      // 這張單的結帳方式（沒選就是客戶平常的）；預排不填結帳方式，到「確認訂單」時才定
+      const termsEff = terms || (pre ? '' : termsOf(data.customer_name))
       if (termsEff) row.cs.terms = termsEff; else delete row.cs.terms
       let { error } = await supabase.from('adv_orders').upsert(row)
       const missing = []
@@ -683,14 +692,18 @@ export default function OrdersPage({ user }) {
       if (error) throw error
       if (missing.length) alert('訂單已存，但' + colMsg(missing))
       rememberTerms(data.customer_name, termsEff, termsSave)
-      showToast(editingOrderId ? '訂單修改成功 ✅' : '訂單已放進「預排客訂」✅')
       fetchOrders()
-      if (formData.is_mixed_box && submitActionRef.current === 'continue' && !editingOrderId) {
+      if (submitActionRef.current === 'continue' && !editingOrderId) { // 存好，再加一個品項：客戶、日期留著，品項、數量清空
         setFormData(p => ({ ...p, item_name: '', quantity: '', notes: '', pack: { ...EMPTY_PACK, ...(p.pack || {}), checks: {} } }))
-        setBoxCountInput(''); setPackOpen(false)
+        setBoxCountInput(''); setPackOpen(false); setFormError('')
         setIsConfirmOpen(false); setPendingOrderData(null)
-      } else { setIsConfirmOpen(false); setPendingOrderData(null); closeForm() }
+        showToast(`「${data.item_name}」已放進預排客訂 ✅ 接著填下一個品項`)
+      } else {
+        setIsConfirmOpen(false); setPendingOrderData(null); closeForm()
+        showToast(editingOrderId ? '訂單修改成功 ✅' : '訂單已放進「預排客訂」✅')
+      }
     } catch (err) { alert('儲存失敗：' + (err.message || JSON.stringify(err))) }
+    finally { savingRef.current = false }
   }
 
   const changeStatus = async (order, direction) => {
@@ -713,6 +726,7 @@ export default function OrdersPage({ user }) {
     setFormError(''); setUseBoxCalc(false); setBoxCountInput('')
     setAddingSize(null); setNewSize('')
     setPlaceOpen(false); setPlaceDraft({ name: '', detail: '' })
+    setPackAreaOpen(false) // 下次新增：「包裝與理貨」先收起來
     setFormData(emptyForm)
   }
 
@@ -724,13 +738,19 @@ export default function OrdersPage({ user }) {
       prodFrom: toIso(order.cs?.prodFrom || ''), prodTo: toIso(order.cs?.prodTo || ''), qtyApprox: !!order.cs?.qtyApprox, prodHint: order.cs?.prodHint || '', terms: order.cs?.terms || '', termsSave: false, arrive: toIso(order.cs?.arrive || ''), barrels: order.cs?.barrels ? String(order.cs.barrels) : '',
     })
     if ((order.box_count||0) > 0) { setUseBoxCalc(true); setBoxCountInput(String(order.box_count)) }
+    setPackAreaOpen(order.status !== 'preorder') // 預排：「包裝與理貨」收起來；已確認的單打開（包材、麥頭可能要改）
     setEditingOrderId(order.id); setIsFormOpen(true)
   }
 
+  // 永久刪除（建錯單才用）；預排客訂的單客戶不要了要按「未成交」，不要刪（確認率才算得對）
   const deleteOrder = async id => {
-    if (!confirm('確定要永久刪除這筆單嗎？')) return
-    await supabase.from('adv_orders').delete().eq('id', id)
-    fetchOrders()
+    const o = orders.find(x => x.id === id)
+    const tip = o?.status === 'preorder' ? '\n\n客戶不要了請按「未成交」，不要刪（未成交會算進確認率，之後也能恢復）。' : ''
+    if (!confirm(`確定要永久刪除這筆單嗎？刪了救不回來。${tip}`)) return false
+    const { error } = await supabase.from('adv_orders').delete().eq('id', id)
+    if (error) { alert('刪除失敗：' + error.message); return false }
+    fetchOrders(); showToast('已刪除')
+    return true
   }
 
   // 規格只存有填的欄位
@@ -1285,12 +1305,56 @@ export default function OrdersPage({ user }) {
     )
   }
 
-  // 預排客訂分頁上方：今日提醒＋本月成效（給客戶服務科與主管看）
-  const renderCsPanel = () => {
+  // ── 預排客訂分頁（客戶服務科）：今天 → 等你定出貨日 → 預排客訂卡片 → 本月成效（收起來）→ 未成交紀錄 ──
+  // 今天：一行看完要追蹤、逾期、出貨日快到（跟分頁上的提醒數字一致）
+  const renderCsToday = () => {
+    const c = cst
+    const items = [
+      ['要追蹤', c.today, '#c2410c', '今天是排定的追蹤日'],
+      ['追蹤逾期', c.overdue, '#b91c1c', '過了追蹤日還沒記錄'],
+      ['出貨日快到', c.shipSoon, '#be123c', `預計出貨日 ${SHIP_WARN_DAYS} 天內、還沒確認訂單`],
+      ...(c.noNext ? [['沒排追蹤日', c.noNext, '#475569', '記一筆追蹤，順便排下次追蹤日']] : []),
+    ]
+    return (
+      <div className="cs-today" style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', rowGap: 2, background: '#fff', border: '1px solid #a5f3fc', borderRadius: 14, padding: '8px 14px', marginBottom: 12, fontSize: 14 }}>
+        <strong style={{ color: '#0e7490', marginRight: 10 }}>👩‍💼 今天</strong>
+        {items.map(([label, n, color, tip], i) => (
+          <span key={label} title={tip} style={{ whiteSpace: 'nowrap' }}>
+            {i > 0 && <span style={{ color: '#cbd5e1', margin: '0 6px' }}>・</span>}
+            <span style={{ color: n ? color : '#64748b', fontWeight: n ? 800 : 500 }}>{label} {n}</span>
+          </span>
+        ))}
+      </div>
+    )
+  }
+
+  // 等你定出貨日：已確認、生產排好了，客服定出貨日（不是預排客訂，所以自己一區）
+  const renderShipTodo = () => shipTodo.length > 0 && (
+    <div className="cs-ship-todo" style={{ background: '#fff', border: '1px solid #fed7aa', borderRadius: 16, padding: '10px 14px', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 6, marginBottom: 2 }}>
+        <strong style={{ fontSize: 15, color: '#c2410c' }}>🚚 等你定出貨日（{shipTodo.length}）</strong>
+        <span style={{ fontSize: 12, color: '#64748b' }}>已確認、生產排好了，按「定出貨日」</span>
+      </div>
+      {shipTodo.map(o => (
+        <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px dashed #fed7aa', flexWrap: 'wrap', fontSize: 13 }}>
+          <span style={{ minWidth: 0 }}>
+            <b>{o.customer_name || o.customerName}</b>　{o.item_name || o.itemName} {o.quantity} 袋
+            <span style={{ color: '#64748b' }}>　生產 {mdw(sdOf(o)) || '—'}{o.cs?.due ? `・交期 ${mdw(o.cs.due)}` : ''}</span>
+          </span>
+          <button onClick={() => openShip(o)} style={{ background: '#c2410c', color: '#fff', border: 'none', borderRadius: 8, padding: '4px 10px', fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', whiteSpace: 'nowrap' }}>🚚 定出貨日</button>
+        </div>
+      ))}
+    </div>
+  )
+
+  // 本月成效（給主管看）：平常收成一行，按「看明細」才展開數字和人員表
+  const renderCsStats = () => {
     const c = cst
     const month = `${Number(c.ym.slice(5))} 月`
+    const avg = c.avgLead == null ? '—' : `${c.avgLead.toFixed(1)} 天`
+    const rate = pct(c.confirmed, c.confirmed + c.lost)
     const tile = (label, value, sub, color) => (
-      <div style={{ background: '#fff', border: '1px solid #cffafe', borderRadius: 12, padding: '8px 10px' }}>
+      <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '8px 10px' }}>
         <div style={{ fontSize: 12, color: '#64748b' }}>{label}</div>
         <div style={{ fontSize: 22, fontWeight: 900, color: color || '#164e63', lineHeight: 1.25 }}>{value}</div>
         {sub && <div style={{ fontSize: 11, color: '#94a3b8' }}>{sub}</div>}
@@ -1298,55 +1362,44 @@ export default function OrdersPage({ user }) {
     )
     const th2 = { padding: '6px 8px', fontWeight: 800 }
     return (
-      <div className="cs-panel" style={{ background: '#ecfeff', border: '1px solid #a5f3fc', borderRadius: 16, padding: 12, marginBottom: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-          <strong style={{ color: '#0e7490', fontSize: 15 }}>👩‍💼 客戶服務科：今日提醒與{month}成效</strong>
-          <span style={{ fontSize: 12, color: '#64748b' }}>新接的單先放這裡，追蹤到客戶確認後按「確認訂單」轉給生產排程科</span>
-        </div>
-        {shipTodo.length > 0 && (
-          <div className="cs-ship-todo" style={{ background: '#fff', border: '1px solid #fed7aa', borderRadius: 12, padding: '8px 10px', marginBottom: 10 }}>
-            <div style={{ fontSize: 13, fontWeight: 800, color: '#c2410c', marginBottom: 2 }}>🚚 已排好生產、等客服定出貨日（{shipTodo.length}）</div>
-            {shipTodo.map(o => (
-              <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '5px 0', borderTop: '1px dashed #fed7aa', flexWrap: 'wrap', fontSize: 13 }}>
-                <span style={{ minWidth: 0 }}>
-                  <b>{o.customer_name || o.customerName}</b>　{o.item_name || o.itemName} {o.quantity} 袋
-                  <span style={{ color: '#64748b' }}>　生產 {mdw(sdOf(o)) || '—'}{o.cs?.due ? `・交期 ${mdw(o.cs.due)}` : ''}</span>
-                </span>
-                <button onClick={() => openShip(o)} style={{ background: '#c2410c', color: '#fff', border: 'none', borderRadius: 8, padding: '4px 10px', fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', whiteSpace: 'nowrap' }}>🚚 定出貨日</button>
+      <div className="cs-panel" style={{ background: '#fff', border: '1px solid #a5f3fc', borderRadius: 14, padding: '8px 14px', margin: '4px 0 10px' }}>
+        <button type="button" className="cs-stats-toggle" onClick={() => setStatsOpen(v => !v)} aria-expanded={statsOpen}
+          style={{ width: '100%', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '2px 10px', background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontFamily: 'inherit', textAlign: 'left', fontSize: 14, color: '#334155' }}>
+          <strong style={{ color: '#0e7490' }}>📊 {month}成效</strong>
+          <span>確認 <b style={{ color: '#047857' }}>{c.confirmed}</b> 件・確認率 {rate}・平均確認 {avg}</span>
+          <span style={{ marginLeft: 'auto', color: '#0e7490', fontWeight: 800, whiteSpace: 'nowrap' }}>{statsOpen ? '收起 ▲' : '看明細 ▾'}</span>
+        </button>
+        {statsOpen && (
+          <div style={{ marginTop: 10 }}>
+            <div className="cs-tiles">
+              {tile(`${month}確認`, `${c.confirmed} 件`, `未成交 ${c.lost} 件 · 確認率 ${rate}`, '#047857')}
+              {tile('平均確認天數', avg, '接單 → 確認訂單')}
+              {tile('準時追蹤率', pct(c.onTime, c.due), `${c.onTime}/${c.due} 次在排定日當天或之前`)}
+            </div>
+            {c.people.length > 0 && (
+              <div style={{ marginTop: 10, overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, background: '#fff', borderRadius: 10, minWidth: 420 }}>
+                  <thead><tr style={{ color: '#0e7490', textAlign: 'right' }}>
+                    <th style={{ ...th2, textAlign: 'left' }}>人員（{month}）</th><th style={th2}>負責中</th><th style={th2}>追蹤次數</th><th style={th2}>準時追蹤</th><th style={th2}>確認</th><th style={th2}>未成交</th>
+                  </tr></thead>
+                  <tbody>{c.people.map(p => (
+                    <tr key={p.name} style={{ borderTop: '1px solid #ecfeff', textAlign: 'right' }}>
+                      <td style={{ textAlign: 'left', padding: '6px 8px', fontWeight: 700 }}>{p.name}</td>
+                      <td style={{ padding: '6px 8px' }}>{p.open}</td>
+                      <td style={{ padding: '6px 8px' }}>{p.logs}</td>
+                      <td style={{ padding: '6px 8px' }}>{pct(p.onTime, p.due)}</td>
+                      <td style={{ padding: '6px 8px', color: '#047857', fontWeight: 700 }}>{p.confirmed}</td>
+                      <td style={{ padding: '6px 8px', color: '#64748b' }}>{p.lost}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
               </div>
-            ))}
+            )}
+            <div style={{ fontSize: 11, color: '#64748b', marginTop: 6, lineHeight: 1.6 }}>
+              準時追蹤＝在上次排定的追蹤日當天或之前記一筆追蹤（逾期還沒追的也算一次沒準時）；確認率＝確認 ÷（確認＋未成交）。
+            </div>
           </div>
         )}
-        <div className="cs-tiles">
-          {tile('待確認', `${c.open} 件`, c.shipSoon ? `${c.shipSoon} 件出貨日 ${SHIP_WARN_DAYS} 天內` : '', c.shipSoon ? '#be123c' : undefined)}
-          {tile('今天要追蹤', `${c.today} 件`, c.noNext ? `另有 ${c.noNext} 件沒排追蹤日` : '', c.today ? '#c2410c' : undefined)}
-          {tile('追蹤逾期', `${c.overdue} 件`, '過了追蹤日還沒記錄', c.overdue ? '#b91c1c' : undefined)}
-          {tile(`${month}確認`, `${c.confirmed} 件`, `未成交 ${c.lost} 件 · 確認率 ${pct(c.confirmed, c.confirmed + c.lost)}`, '#047857')}
-          {tile('平均確認天數', c.avgLead == null ? '—' : `${c.avgLead.toFixed(1)} 天`, '接單 → 確認訂單')}
-          {tile('準時追蹤率', pct(c.onTime, c.due), `${c.onTime}/${c.due} 次在排定日當天或之前`)}
-        </div>
-        {c.people.length > 0 && (
-          <div style={{ marginTop: 10, overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, background: '#fff', borderRadius: 10, minWidth: 420 }}>
-              <thead><tr style={{ color: '#0e7490', textAlign: 'right' }}>
-                <th style={{ ...th2, textAlign: 'left' }}>人員（{month}）</th><th style={th2}>負責中</th><th style={th2}>追蹤次數</th><th style={th2}>準時追蹤</th><th style={th2}>確認</th><th style={th2}>未成交</th>
-              </tr></thead>
-              <tbody>{c.people.map(p => (
-                <tr key={p.name} style={{ borderTop: '1px solid #ecfeff', textAlign: 'right' }}>
-                  <td style={{ textAlign: 'left', padding: '6px 8px', fontWeight: 700 }}>{p.name}</td>
-                  <td style={{ padding: '6px 8px' }}>{p.open}</td>
-                  <td style={{ padding: '6px 8px' }}>{p.logs}</td>
-                  <td style={{ padding: '6px 8px' }}>{pct(p.onTime, p.due)}</td>
-                  <td style={{ padding: '6px 8px', color: '#047857', fontWeight: 700 }}>{p.confirmed}</td>
-                  <td style={{ padding: '6px 8px', color: '#64748b' }}>{p.lost}</td>
-                </tr>
-              ))}</tbody>
-            </table>
-          </div>
-        )}
-        <div style={{ fontSize: 11, color: '#64748b', marginTop: 6, lineHeight: 1.6 }}>
-          準時追蹤＝在上次排定的追蹤日當天或之前記一筆追蹤（逾期還沒追的也算一次沒準時）；確認率＝確認 ÷（確認＋未成交）。
-        </div>
       </div>
     )
   }
@@ -1369,6 +1422,21 @@ export default function OrdersPage({ user }) {
             </div>
           ))}
         </div>
+      )}
+    </div>
+  )
+
+  // 表單裡的「客戶指定生產區間」（已確認的單；預排的單原本就有區間才出現）
+  const renderFormWin = () => formShowWin && (
+    <div className="op-prodwin" style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 14, padding: '10px 12px', marginBottom: 10 }}>
+      <div style={{ fontSize: 13, color: '#92400e', fontWeight: 800, marginBottom: 6 }}>🗓 客戶指定生產區間 <span style={{ fontWeight: 400, color: '#a16207', fontSize: 12 }}>（生產排程科在這幾天內排；客戶改日期就改這裡）</span></div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto minmax(0,1fr)', gap: 6, alignItems: 'center' }}>
+        <input type="date" name="prodFrom" value={formData.prodFrom || ''} onChange={handleInputChange} aria-label="生產區間開始" style={{ width: '100%', minWidth: 0, background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px', fontFamily: 'inherit', fontSize: 15 }} />
+        <span style={{ color: '#a16207', fontWeight: 800 }}>～</span>
+        <input type="date" name="prodTo" value={formData.prodTo || ''} onChange={handleInputChange} aria-label="生產區間結束" style={{ width: '100%', minWidth: 0, background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px', fontFamily: 'inherit', fontSize: 15 }} />
+      </div>
+      {formData.prodFrom && formData.scheduled_date && (formData.scheduled_date < formData.prodFrom || formData.scheduled_date > formData.prodTo) && (
+        <div style={{ color: '#dc2626', fontWeight: 800, fontSize: 13, marginTop: 6 }}>⚠ 排程生產日不在客戶指定的區間</div>
       )}
     </div>
   )
@@ -1461,15 +1529,7 @@ export default function OrdersPage({ user }) {
         .op-cards { column-gap: 16px; }
         @media (min-width: 760px) { .op-tabs { grid-template-columns: repeat(7, 1fr); } }
         @media (min-width: 900px) { .op-cards { columns: 2; } }
-        .cs-tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
-        @media (min-width: 760px) { .cs-tiles { grid-template-columns: repeat(6, 1fr); } }
-        .op-sop-date { margin-left: auto; }
-        @media (max-width: 599px) { /* 手機：更新日期換到第二行 */
-          .op-sop-bar { flex-wrap: wrap; row-gap: 2px; }
-          .op-sop-sub { display: none; }
-          .op-sop-go { margin-left: auto; }
-          .op-sop-date { order: 3; flex-basis: 100%; margin-left: 0; }
-        }
+        .cs-tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
       `}</style>
       <div className="op-wrap">
         <div className="op-tabs" style={{ background: 'rgba(255,255,255,.5)', borderRadius: 16, padding: 4, marginBottom: 12, gap: 4 }}>
@@ -1489,17 +1549,17 @@ export default function OrdersPage({ user }) {
           ))}
         </div>
 
-        {/* 預排客訂分頁：SOP（快速上手）＋更新日期 */}
-        {activeTab === 'preorder' && (
-          <button type="button" className="op-sop-bar" onClick={() => setSopOpen(true)} aria-label={`打開預排客訂 SOP（更新日期 ${sopDate(SOP_UPDATED)}）`} style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 10, background: '#fff', border: '1px solid #a5f3fc', borderLeft: '5px solid #0e7490', borderRadius: 14, padding: '9px 14px', marginBottom: 12, cursor: 'pointer', fontFamily: 'inherit', textAlign: 'left' }}>
-            <span style={{ fontSize: 15, fontWeight: 900, color: '#0e7490', whiteSpace: 'nowrap' }}>📖 預排客訂 SOP</span>
-            <span className="op-sop-sub" style={{ fontSize: 13, color: '#64748b', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>快速上手：新增 → 追蹤 → 確認訂單／未成交</span>
-            <span className="op-sop-date" style={{ fontSize: 13, color: '#64748b', whiteSpace: 'nowrap' }}>更新日期 <b style={{ color: '#164e63' }}>{sopDate(SOP_UPDATED)}</b></span>
-            <span className="op-sop-go" style={{ fontSize: 14, fontWeight: 800, color: '#0e7490', whiteSpace: 'nowrap' }}>打開 ›</span>
-          </button>
-        )}
-
-        <input type="text" placeholder={activeTab === 'shipped' ? '🔍 搜尋口味或客戶（查全部月份）...' : '🔍 篩選口味或客戶...'} value={filterFlavor} onChange={e => setFilterFlavor(e.target.value)} style={{ width: '100%', background: 'rgba(255,255,255,.8)', border: 'none', borderRadius: 16, padding: '12px 16px', fontSize: 15, fontWeight: 700, marginBottom: 12, fontFamily: 'inherit' }} />
+        {/* 搜尋框；預排客訂分頁右邊多一個 SOP 小按鈕（含更新日期） */}
+        <div className="op-search-row" style={{ display: 'flex', gap: 8, alignItems: 'stretch', marginBottom: 12 }}>
+          <input type="text" placeholder={activeTab === 'shipped' ? '🔍 搜尋口味或客戶（查全部月份）...' : '🔍 篩選口味或客戶...'} value={filterFlavor} onChange={e => setFilterFlavor(e.target.value)} aria-label="篩選口味或客戶" style={{ flex: 1, minWidth: 0, background: 'rgba(255,255,255,.8)', border: 'none', borderRadius: 16, padding: '12px 16px', fontSize: 15, fontWeight: 700, fontFamily: 'inherit' }} />
+          {activeTab === 'preorder' && (
+            <button type="button" className="op-sop-bar" onClick={() => setSopOpen(true)} aria-label={`打開預排客訂 SOP（更新日期 ${sopDate(SOP_UPDATED)}）`} title="預排客訂 SOP：新增 → 追蹤 → 確認訂單／未成交"
+              style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', background: '#fff', border: '1px solid #a5f3fc', borderRadius: 16, padding: '4px 12px', cursor: 'pointer', fontFamily: 'inherit', lineHeight: 1.3 }}>
+              <span style={{ fontSize: 14, fontWeight: 900, color: '#0e7490', whiteSpace: 'nowrap' }}>📖 SOP</span>
+              <span className="op-sop-date" style={{ fontSize: 11, color: '#64748b', whiteSpace: 'nowrap' }}>{sopDate(SOP_UPDATED)} 更新</span>
+            </button>
+          )}
+        </div>
 
         {/* 完成出貨：月份分類（歷史出貨） */}
         {activeTab === 'shipped' && shipMonths.length > 0 && (
@@ -1522,16 +1582,23 @@ export default function OrdersPage({ user }) {
           </div>
         )}
 
-        {activeTab === 'preorder' && renderCsPanel()}
+        {activeTab === 'preorder' && <>
+          {renderCsToday()}
+          {renderShipTodo()}
+          <div className="cs-pre-title" style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', margin: '0 4px 8px' }}>
+            <strong style={{ fontSize: 16, color: '#164e63' }}>📞 預排客訂（{filteredOrders.length}）</strong>
+            <span style={{ fontSize: 12, color: '#64748b' }}>客戶還沒確定的單：聯絡就記一筆追蹤，確定了按「確認訂單」</span>
+          </div>
+        </>}
         {activeTab === ANOMALY ? renderAnomaly() : groupList.length === 0
-            ? <div style={{ textAlign: 'center', padding: '60px 0', color: '#94a3b8', fontStyle: 'italic' }}>{activeTab === 'preorder' ? '目前沒有預排客訂。新接的單按右上「新增客訂」放進來。' : '目前無資料'}</div>
+            ? <div style={{ textAlign: 'center', padding: activeTab === 'preorder' ? '24px 0 28px' : '60px 0', color: '#94a3b8', fontStyle: 'italic' }}>{activeTab === 'preorder' ? (kw ? `沒有符合「${kw}」的預排客訂` : '目前沒有預排客訂。客戶一問，就按右上「新增客訂」。') : '目前無資料'}</div>
             : <div className="op-cards">{groupList.map(([gKey, group]) => {
               const allOrders = group.all || []
               const parentName = group.parent
               const subGroups = group.subGroups || { [parentName]: allOrders }
               const hasMultipleSub = Object.keys(subGroups).length > 1
               // 整批（同客戶同出貨日，含已經到其他關卡的單）
-              const batch = batches[gKey] || allOrders
+              const batch = group.td ? (batches[gKey] || allOrders) : allOrders // 出貨日還沒定的不是同一批
               const others = batch.filter(o => o.status !== activeTab)
               const otherBy = others.reduce((m, o) => ({ ...m, [o.status]: (m[o.status] || 0) + 1 }), {})
               const bPkg = batch.reduce((s, o) => s + getPkgCount(o), 0)
@@ -1675,14 +1742,14 @@ export default function OrdersPage({ user }) {
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 8, borderTop: '1px dashed #f1f5f9' }}>
                         <div style={{ fontSize: 12, color: '#94a3b8' }}>
                           {(o.scheduled_date||o.scheduledDate) && <div>排程：{o.scheduled_date||o.scheduledDate}</div>}
-                          <div style={{ fontWeight: 700, color: th.accent, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            {o.status === 'preorder' ? '預計出貨' : '出貨'}：{o.target_date||o.targetDate || '未定'}
+                          {o.status !== 'preorder' && <div style={{ fontWeight: 700, color: th.accent, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            出貨：{o.target_date||o.targetDate || '未定'}
                             {ACTIVE.includes(o.status) && !shipDateOf(o) && (
                               <button onClick={() => openShip(o)} className="op-ship-btn" style={{ background: '#fff7ed', border: '1px solid #fdba74', color: '#c2410c', borderRadius: 8, padding: '2px 8px', fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}>🚚 定出貨日</button>
                             )}
-                          </div>
+                          </div>}
                         </div>
-                        <div style={{ display: 'flex', gap: 4 }}>
+                        <div style={{ display: 'flex', gap: o.status === 'preorder' ? 6 : 4, alignItems: 'center' }}>
                           {o.status === 'pending' && (() => { // 等待排程：生產排程加入 Google 日曆
                             const added = prodCalInfo(o).added
                             return (
@@ -1690,10 +1757,14 @@ export default function OrdersPage({ user }) {
                                 style={{ background: added ? '#eff6ff' : 'none', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: added ? 13 : 16, fontWeight: 800, color: '#2563eb', padding: '4px 6px', whiteSpace: 'nowrap', fontFamily: 'inherit' }}>📅{added ? ' 已加' : ''}</button>
                             )
                           })()}
-                          <button onClick={() => openEditForm(o)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#94a3b8', padding: '4px 6px' }}>✏️</button>
-                          <button onClick={() => deleteOrder(o.id)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#94a3b8', padding: '4px 6px' }}>🗑️</button>
                           {o.status === 'preorder'
-                            ? <button onClick={() => setLostModal({ order: o, reason: '', note: '' })} style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, cursor: 'pointer', padding: '4px 8px', fontSize: 12, color: '#64748b' }}>未成交</button>
+                            ? <button onClick={() => openEditForm(o)} className="op-edit-btn" aria-label="改單" style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, cursor: 'pointer', padding: '4px 8px', fontSize: 12, color: '#475569', fontFamily: 'inherit', whiteSpace: 'nowrap' }}>✏️ 改單</button>
+                            : <>
+                              <button onClick={() => openEditForm(o)} aria-label="改單" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#94a3b8', padding: '4px 6px' }}>✏️</button>
+                              <button onClick={() => deleteOrder(o.id)} aria-label="刪除" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#94a3b8', padding: '4px 6px' }}>🗑️</button>
+                            </>}
+                          {o.status === 'preorder'
+                            ? <button onClick={() => setLostModal({ order: o, reason: '', note: '' })} style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, cursor: 'pointer', padding: '4px 8px', fontSize: 12, color: '#64748b', fontFamily: 'inherit', whiteSpace: 'nowrap' }}>未成交</button>
                             : <button onClick={() => changeStatus(o, -1)} style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, cursor: 'pointer', padding: '4px 8px', fontSize: 11, color: '#475569' }}>退回上一狀態</button>}
                           {NEXT_ACTION[o.status] && (
                           <button onClick={() => openNext(o)} style={{ background: th.header, color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', padding: '6px 14px', fontWeight: 700, fontSize: 14 }}>
@@ -1720,7 +1791,10 @@ export default function OrdersPage({ user }) {
                 )}
               </div>
             )})}</div>}
-        {activeTab === 'preorder' && renderLostList()}
+        {activeTab === 'preorder' && <>
+          {renderCsStats()}
+          {renderLostList()}
+        </>}
       </div>
 
       {/* 未成交 */}
@@ -1800,7 +1874,7 @@ export default function OrdersPage({ user }) {
           <div style={{ background: '#fff', width: '100%', maxWidth: statusModal.order.status === 'preorder' ? 400 : 320, borderRadius: 24, padding: 24, maxHeight: '92vh', overflowY: 'auto' }}>
             <h2 style={{ fontSize: 16, fontWeight: 900, marginBottom: 6 }}>{statusModal.label}</h2>
             <div style={{ fontSize: 13, color: '#64748b', marginBottom: 16 }}>
-              {statusModal.order.customer_name || statusModal.order.customerName} ・ {statusModal.order.item_name || statusModal.order.itemName}
+              {statusModal.order.customer_name || statusModal.order.customerName} ・ {statusModal.order.item_name || statusModal.order.itemName} ・ <b style={{ color: '#334155' }}>{isApprox(statusModal.order) ? '約 ' : ''}{statusModal.order.quantity} 袋</b>
             </div>
             {STAGE[statusModal.order.status]?.note && (
               <div style={{ fontSize: 14, color: mth.accent, background: mth.bg, borderRadius: 12, padding: '10px 12px', marginBottom: 16, lineHeight: 1.6 }}>
@@ -1816,9 +1890,9 @@ export default function OrdersPage({ user }) {
             )}
             {statusModal.order.status === 'preorder' && <>
               {renderConfWin(statusModal.order)}
-              {renderPay(shipSt, setShipP, statusModal.order.customer_name || statusModal.order.customerName)}
-              {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
               {renderShipDate(shipSt, setShipP, false, parentOf(statusModal.order))}
+              {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
+              {renderPay(shipSt, setShipP, statusModal.order.customer_name || statusModal.order.customerName)}
               {statusErr && <div style={{ color: '#dc2626', fontSize: 13, fontWeight: 700, margin: '-4px 0 12px' }}>{statusErr}</div>}
             </>}
             {statusModal.order.status === 'pending' && renderDueInfo(orders.find(x => x.id === statusModal.order.id) || statusModal.order, statusDate)}
@@ -1902,9 +1976,9 @@ export default function OrdersPage({ user }) {
               <div style={{ fontSize: 14, background: '#f0fdf4', color: '#065f46', borderRadius: 12, padding: '8px 12px', marginBottom: 12, lineHeight: 1.6 }}>
                 目前在「{STATUS_LABEL[o.status]}」・排程生產日 <b>{sd ? mdw(sd) : '還沒排'}</b>
               </div>
-              {renderPay(shipSt, setShipP, nm)}
-              {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
               {renderShipDate(shipSt, setShipP, true, parentOf(o))}
+              {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
+              {renderPay(shipSt, setShipP, nm)}
               {others.length > 0 && (
                 <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '8px 10px', marginBottom: 12, cursor: 'pointer', fontSize: 13, color: '#334155', lineHeight: 1.5 }}>
                   <input type="checkbox" checked={shipFor.withOthers} onChange={e => setShipFor(f => ({ ...f, withOthers: e.target.checked }))} aria-label="同客戶出貨日待定的一起定" style={{ width: 16, height: 16, marginTop: 2, flexShrink: 0 }} />
@@ -2044,7 +2118,7 @@ export default function OrdersPage({ user }) {
               {pendingOrderData.arrive && !pendingOrderData.merge?.on && <div style={{ background: '#f0fdf4', borderRadius: 8, padding: '6px 10px', fontSize: 13, fontWeight: 700, color: '#166534' }}>📦 {mdw(pendingOrderData.arrive)} 到貨</div>}
               {(pendingOrderData.terms || termsOf(pendingOrderData.customer_name)) && <div className="op-confirm-terms" style={{ background: '#f8fafc', borderRadius: 8, padding: '6px 10px', fontSize: 13, fontWeight: 700, color: '#475569' }}>💳 {(pendingOrderData.terms || termsOf(pendingOrderData.customer_name)) === 'fixed' ? '固定結帳' : '先付款'}</div>}
             </div>
-            <button onClick={executeSave} style={{ width: '100%', padding: '12px', background: '#059669', color: '#fff', border: 'none', borderRadius: 16, fontWeight: 900, fontSize: 15, cursor: 'pointer', marginBottom: 8 }}>確認無誤，正式存檔</button>
+            <button onClick={() => executeSave()} style={{ width: '100%', padding: '12px', background: '#059669', color: '#fff', border: 'none', borderRadius: 16, fontWeight: 900, fontSize: 15, cursor: 'pointer', marginBottom: 8 }}>確認無誤，正式存檔</button>
             <button onClick={() => setIsConfirmOpen(false)} style={{ width: '100%', padding: '10px', background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 16, fontWeight: 700, cursor: 'pointer' }}>返回修改</button>
           </div>
         </div>
@@ -2055,7 +2129,10 @@ export default function OrdersPage({ user }) {
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.6)', zIndex: 50, overflowY: 'auto', padding: '16px 16px 60px' }}>
           <form onSubmit={handleFormSubmit} style={{ background: '#fff', width: '100%', maxWidth: 440, borderRadius: 28, padding: 24, margin: '0 auto', boxShadow: '0 20px 60px rgba(0,0,0,.2)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, borderBottom: '1px solid #f1f5f9', paddingBottom: 12 }}>
-              <h2 style={{ fontSize: 16, fontWeight: 900 }}>{editingOrderId ? '修改訂單' : '新增客訂訂單'}</h2>
+              <div>
+                <h2 style={{ fontSize: 16, fontWeight: 900 }}>{!editingOrderId ? '新增客訂' : formIsPre ? '修改預排客訂' : '修改訂單'}</h2>
+                {!editingOrderId && <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>先放進「預排客訂」；客戶確定了，在卡片按「確認訂單」</div>}
+              </div>
               <button type="button" onClick={closeForm} style={{ background: '#f8fafc', border: 'none', borderRadius: '50%', width: 32, height: 32, cursor: 'pointer' }}>✕</button>
             </div>
 
@@ -2077,7 +2154,7 @@ export default function OrdersPage({ user }) {
                 const nm = formData.item_name.trim()
                 if (!nm) return null
                 const sp = itemSpecs[nm]
-                if (!savedItems.includes(nm)) return <div className="op-item-spec" style={{ fontSize: 12, color: '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>清單裡沒有這個品項，客製品照打就好；固定品項填好規格後，按包材下面的「💾 存成固定規格」。</div>
+                if (!savedItems.includes(nm)) return <div className="op-item-spec" style={{ fontSize: 12, color: '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>清單裡沒有這個品項，客製品照打就好；固定品項：打開下面「🚛 包裝與理貨」填好包材，按「💾 存成固定規格」。</div>
                 if (!sp) return null
                 const parts = [sp.g ? `${sp.g}g/袋` : '', specBoxTxt(sp), sp.pack ? `包材 ${packTxt(sp.pack) || '不用內包裝、貼紙'}` : ''].filter(Boolean)
                 return (
@@ -2138,237 +2215,271 @@ export default function OrdersPage({ user }) {
                       {perBoxNow > 0 && qty > 0 && <div style={{ fontSize: 12, color: '#64748b', marginTop: 4, textAlign: 'center' }}>約 {Math.floor(qty / perBoxNow)} 箱{qty % perBoxNow ? ` + ${qty % perBoxNow} 袋` : ''}</div>}
                     </>
                   )}
+                  <div className="op-weight" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 10, paddingTop: 8, borderTop: '1px dashed #e2e8f0', fontSize: 13, fontWeight: 700, color: '#475569' }}>
+                    每袋重量
+                    <input type="number" min="0" name="weight_per_bag" value={formData.weight_per_bag} onChange={handleInputChange} aria-label="每袋重量"
+                      style={{ ...inp, width: 100, textAlign: 'center', fontSize: 16, fontWeight: 900, color: '#ef4444' }} />
+                    g
+                    {sp && Number(sp.g) > 0 && Number(sp.g) === Number(formData.weight_per_bag) && <span style={{ fontSize: 12, color: '#4f46e5' }}>（固定規格）</span>}
+                  </div>
                 </div>
               )
             })()}
 
-            {/* 4. 每袋重量 */}
-            <div style={{ marginBottom: 12 }}>
-              <div style={{ fontSize: 13, color: '#ef4444', fontWeight: 700, marginBottom: 4 }}>每袋重量(g)</div>
-              <input type="number" name="weight_per_bag" value={formData.weight_per_bag} onChange={handleInputChange} aria-label="每袋重量" style={{ width: '100%', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 12, padding: '10px', fontSize: 16, fontWeight: 900, color: '#ef4444', textAlign: 'center', fontFamily: 'inherit' }} />
-            </div>
+            {/* 5. 預排：大概什麼時候做（代工）、預計出貨日（選填）。排程生產日、到貨日、結帳方式、付款日、併櫃到「確認訂單」才填 */}
+            {formIsPre && <>
+              {formOem && (
+                <div className="op-prodhint" style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 14, padding: '10px 12px', marginBottom: 10 }}>
+                  <div style={{ fontSize: 13, color: '#92400e', fontWeight: 800, marginBottom: 6 }}>🗓 大概什麼時候做 <span style={{ fontWeight: 400, color: '#a16207', fontSize: 12 }}>（代工：客戶怎麼說就怎麼寫；選填）</span></div>
+                  <input type="text" name="prodHint" value={formData.prodHint || ''} onChange={handleInputChange} maxLength={20} placeholder="例：月底、12 月上旬" aria-label="大概什麼時候做" style={{ width: '100%', background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px 10px', fontFamily: 'inherit', fontSize: 15 }} />
+                  <div style={{ fontSize: 12, color: '#a16207', marginTop: 6 }}>客戶給了幾號～幾號，到卡片上按「確認訂單」時再填生產區間。</div>
+                </div>
+              )}
+              {renderFormWin()}
+              <div className="op-pre-ship" style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 13, color: '#ef4444', fontWeight: 700, marginBottom: 4 }}>預計出貨日<span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 12 }}>（客戶希望哪天出貨；不知道先空著）</span></div>
+                <input type="date" name="target_date" value={formData.target_date} onChange={handleInputChange} aria-label="預計出貨日" style={{ width: '100%', background: '#fef2f2', border: 'none', borderRadius: 12, padding: '10px', fontFamily: 'inherit' }} />
+              </div>
+            </>}
 
-            {/* 5. 特殊備註 */}
+            {/* 6. 特殊備註 */}
             <div style={{ marginBottom: 12 }}>
               <div style={{ fontSize: 13, color: '#94a3b8', fontWeight: 700, marginBottom: 4 }}>特殊備註</div>
               <textarea name="notes" value={formData.notes} onChange={handleInputChange} rows="2" aria-label="特殊備註" style={{ width: '100%', background: '#f8fafc', border: 'none', borderRadius: 12, padding: '10px 12px', fontFamily: 'inherit', resize: 'none' }} />
             </div>
 
-            {/* 6. 併箱口味 */}
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 12, padding: 12, cursor: 'pointer', marginBottom: 12 }}>
-              <input type="checkbox" name="is_mixed_box" checked={formData.is_mixed_box} onChange={handleInputChange} style={{ width: 17, height: 17, marginTop: 1 }} />
-              <span style={{ fontSize: 13, fontWeight: 700, color: '#92400e' }}>併箱口味（儲存後保留客戶與日期，方便輸入下一項）</span>
-            </label>
+            {/* 7. 包裝與理貨（併箱、物流、麥頭、外箱貼、包材）：預排先收起來（固定品項已帶好），已確認的單打開 */}
+            <div className="op-pack-area" style={{ border: '1px solid #c7d2fe', borderRadius: 16, padding: packAreaOpen ? '10px 10px 0' : '10px 14px', marginBottom: 12 }}>
+              <button type="button" className="op-pack-toggle" onClick={() => setPackAreaOpen(v => !v)} aria-expanded={packAreaOpen}
+                style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, background: 'none', border: 'none', padding: packAreaOpen ? '0 4px 10px' : 0, cursor: 'pointer', fontFamily: 'inherit', textAlign: 'left' }}>
+                <span style={{ fontSize: 14, fontWeight: 800, color: '#4f46e5' }}>🚛 包裝與理貨</span>
+                <span style={{ fontSize: 13, fontWeight: 800, color: '#4f46e5', whiteSpace: 'nowrap' }}>{packAreaOpen ? '收起 ▲' : '打開 ▾'}</span>
+              </button>
+              {!packAreaOpen && (() => {
+                const pk = { ...EMPTY_PACK, ...(formData.pack || {}) }
+                const sum = !formData.item_name.trim() ? '選了品項，固定規格會自動帶入' : [
+                  formData.logistics || '物流未定',
+                  formData.shipping_mark && '一般麥頭',
+                  formData.color_mark && `彩色麥頭${formData.color_mark_note ? `(${formData.color_mark_note})` : ''}`,
+                  pk.carton && '外箱貼',
+                  `包材：${packTxt(pk) || '不用內包裝、貼紙'}`,
+                  formData.is_mixed_box && '併箱',
+                ].filter(Boolean).join('・')
+                return <>
+                  <div className="op-pack-area-sum" style={{ fontSize: 13, fontWeight: 700, color: '#334155', marginTop: 4, lineHeight: 1.5 }}>{sum}</div>
+                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>固定品項已帶好；物流、麥頭、外箱貼、包材有特殊需求再打開</div>
+                </>
+              })()}
+              {packAreaOpen && <>
+                {/* 併箱：這個口味跟別的口味裝同一箱（卡片標「併箱」） */}
+                <label className="op-mixed" style={{ display: 'flex', alignItems: 'flex-start', gap: 10, background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 12, padding: 12, cursor: 'pointer', marginBottom: 12 }}>
+                  <input type="checkbox" name="is_mixed_box" checked={formData.is_mixed_box} onChange={handleInputChange} aria-label="併箱" style={{ width: 17, height: 17, marginTop: 1 }} />
+                  <span style={{ fontSize: 13, fontWeight: 700, color: '#92400e' }}>📦 併箱：這個口味跟別的口味裝同一箱</span>
+                </label>
 
-            {/* 7. 理貨與裝箱資訊：物流、麥頭、外箱貼（外箱規格、每箱袋數在「訂購數量」） */}
-            <div style={{ background: '#eef2ff', borderRadius: 16, padding: 14, marginBottom: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: '#4f46e5', marginBottom: 10 }}>🚛 理貨與裝箱資訊</div>
-              <div style={{ marginBottom: 8 }}>
-                <div style={{ fontSize: 12, color: '#6366f1', marginBottom: 3 }}>物流方式</div>
-                <select name="logistics" value={formData.logistics} onChange={handleInputChange} aria-label="物流方式" style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px', fontFamily: 'inherit' }}>
-                  <option value="">請選擇</option>
-                  <option>黑貓</option><option>新竹</option><option>大榮</option><option>自取</option>
-                </select>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(100px, 1fr))', gap: 6 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 5, background: '#fff', padding: '7px 8px', borderRadius: 10, cursor: 'pointer' }}>
-                  <input type="checkbox" name="shipping_mark" checked={formData.shipping_mark} onChange={handleInputChange} style={{ width: 15, height: 15, flexShrink: 0 }} />
-                  <span style={{ fontSize: 13, fontWeight: 700, color: '#ef4444', whiteSpace: 'nowrap' }}>🏷️ 一般麥頭</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 5, background: '#fff', padding: '7px 8px', borderRadius: 10, cursor: 'pointer' }}>
-                  <input type="checkbox" name="color_mark" checked={formData.color_mark} onChange={handleInputChange} style={{ width: 15, height: 15, flexShrink: 0 }} />
-                  <span style={{ fontSize: 13, fontWeight: 700, color: '#7e22ce', whiteSpace: 'nowrap' }}>🎨 彩色麥頭</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 5, background: '#fff', padding: '7px 8px', borderRadius: 10, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={!!formData.pack?.carton} onChange={e => setPack({ carton: e.target.checked })} aria-label="外箱貼" style={{ width: 15, height: 15, flexShrink: 0 }} />
-                  <span style={{ fontSize: 13, fontWeight: 700, color: '#0e7490', whiteSpace: 'nowrap' }}>📌 外箱貼</span>
-                </label>
-              </div>
-              {formData.color_mark && (
-                <input type="text" name="color_mark_note" value={formData.color_mark_note} onChange={handleInputChange} placeholder="顏色說明（例：紅色）" style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', marginTop: 6, fontSize: 13 }} />
-              )}
-              {formData.pack?.carton && (
-                <input type="text" value={formData.pack?.cartonNote || ''} onChange={e => setPack({ cartonNote: e.target.value })} placeholder="外箱貼說明（選填，例：品名貼、條碼貼）" aria-label="外箱貼說明"
-                  style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', marginTop: 6, fontSize: 13 }} />
-              )}
-            </div>
-
-            {/* 8. 包材：內包裝（彩袋／空白真空袋＋尺寸 cm）＋貼紙（尺寸 mm、送印／自印、內容）；固定品項帶入後收起來 */}
-            {(() => {
-              const nm = formData.item_name.trim()
-              const sp = itemSpecs[nm]
-              const fixed = sp?.pack || null // 品項固定包材
-              const pk = { ...EMPTY_PACK, ...(formData.pack || {}) }
-              const collapsed = !!fixed && !packOpen && samePack(pk, fixed) // 跟固定包材一樣就收起來
-              const seg = on => ({ flex: 1, padding: '8px 6px', borderRadius: 10, border: `1px solid ${on ? '#7c3aed' : '#ddd6fe'}`, background: on ? '#7c3aed' : '#fff', color: on ? '#fff' : '#6d28d9', fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' })
-              // 尺寸列：選單＋「新增／刪除尺寸」（展開後可輸入新尺寸、按 × 刪掉清單裡的尺寸）
-              const sizeRow = (kind, label, unit, value, pick) => {
-                const opts = allSizes[kind]
-                const extra = value && !opts.includes(value) ? value : '' // 舊訂單用的尺寸已從清單刪掉時，仍顯示它
-                return (
+                {/* 理貨與裝箱：物流、麥頭、外箱貼（外箱規格、每箱袋數在「訂購數量」） */}
+                <div style={{ background: '#eef2ff', borderRadius: 16, padding: 14, marginBottom: 12 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: '#4f46e5', marginBottom: 10 }}>理貨與裝箱</div>
                   <div style={{ marginBottom: 8 }}>
-                    <div style={{ fontSize: 12, color: '#7c3aed', marginBottom: 3 }}>{label}（單位{unit}）</div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <select value={value} onChange={e => pick(e.target.value)} aria-label={label}
-                        style={{ flex: 1, background: '#fff', border: value ? 'none' : '1px solid #f59e0b', borderRadius: 10, padding: '8px', fontFamily: 'inherit' }}>
-                        <option value="">選擇尺寸</option>
-                        {opts.map(s => <option key={s} value={s}>{s}</option>)}
-                        {extra && <option value={extra}>{extra}（已從清單刪除）</option>}
-                      </select>
-                      <button type="button" onClick={() => { setAddingSize(addingSize === kind ? null : kind); setNewSize('') }} aria-expanded={addingSize === kind}
-                        style={{ background: addingSize === kind ? '#ede9fe' : '#fff', border: '1px dashed #a78bfa', borderRadius: 10, padding: '0 10px', color: '#6d28d9', fontWeight: 700, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit', whiteSpace: 'nowrap' }}>＋ 新增／刪除尺寸</button>
-                    </div>
-                    {addingSize === kind && (
-                      <div style={{ background: '#fff', border: '1px solid #ddd6fe', borderRadius: 10, padding: 8, marginTop: 6 }}>
+                    <div style={{ fontSize: 12, color: '#6366f1', marginBottom: 3 }}>物流方式</div>
+                    <select name="logistics" value={formData.logistics} onChange={handleInputChange} aria-label="物流方式" style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px', fontFamily: 'inherit' }}>
+                      <option value="">請選擇</option>
+                      <option>黑貓</option><option>新竹</option><option>大榮</option><option>自取</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(100px, 1fr))', gap: 6 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5, background: '#fff', padding: '7px 8px', borderRadius: 10, cursor: 'pointer' }}>
+                      <input type="checkbox" name="shipping_mark" checked={formData.shipping_mark} onChange={handleInputChange} style={{ width: 15, height: 15, flexShrink: 0 }} />
+                      <span style={{ fontSize: 13, fontWeight: 700, color: '#ef4444', whiteSpace: 'nowrap' }}>🏷️ 一般麥頭</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5, background: '#fff', padding: '7px 8px', borderRadius: 10, cursor: 'pointer' }}>
+                      <input type="checkbox" name="color_mark" checked={formData.color_mark} onChange={handleInputChange} style={{ width: 15, height: 15, flexShrink: 0 }} />
+                      <span style={{ fontSize: 13, fontWeight: 700, color: '#7e22ce', whiteSpace: 'nowrap' }}>🎨 彩色麥頭</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5, background: '#fff', padding: '7px 8px', borderRadius: 10, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={!!formData.pack?.carton} onChange={e => setPack({ carton: e.target.checked })} aria-label="外箱貼" style={{ width: 15, height: 15, flexShrink: 0 }} />
+                      <span style={{ fontSize: 13, fontWeight: 700, color: '#0e7490', whiteSpace: 'nowrap' }}>📌 外箱貼</span>
+                    </label>
+                  </div>
+                  {formData.color_mark && (
+                    <input type="text" name="color_mark_note" value={formData.color_mark_note} onChange={handleInputChange} placeholder="顏色說明（例：紅色）" style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', marginTop: 6, fontSize: 13 }} />
+                  )}
+                  {formData.pack?.carton && (
+                    <input type="text" value={formData.pack?.cartonNote || ''} onChange={e => setPack({ cartonNote: e.target.value })} placeholder="外箱貼說明（選填，例：品名貼、條碼貼）" aria-label="外箱貼說明"
+                      style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', marginTop: 6, fontSize: 13 }} />
+                  )}
+                </div>
+
+                {/* 包材：內包裝（彩袋／空白真空袋＋尺寸 cm）＋貼紙（尺寸 mm、送印／自印、內容）；固定品項帶入後收起來 */}
+                {(() => {
+                  const nm = formData.item_name.trim()
+                  const sp = itemSpecs[nm]
+                  const fixed = sp?.pack || null // 品項固定包材
+                  const pk = { ...EMPTY_PACK, ...(formData.pack || {}) }
+                  const collapsed = !!fixed && !packOpen && samePack(pk, fixed) // 跟固定包材一樣就收起來
+                  const seg = on => ({ flex: 1, padding: '8px 6px', borderRadius: 10, border: `1px solid ${on ? '#7c3aed' : '#ddd6fe'}`, background: on ? '#7c3aed' : '#fff', color: on ? '#fff' : '#6d28d9', fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' })
+                  // 尺寸列：選單＋「新增／刪除尺寸」（展開後可輸入新尺寸、按 × 刪掉清單裡的尺寸）
+                  const sizeRow = (kind, label, unit, value, pick) => {
+                    const opts = allSizes[kind]
+                    const extra = value && !opts.includes(value) ? value : '' // 舊訂單用的尺寸已從清單刪掉時，仍顯示它
+                    return (
+                      <div style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 12, color: '#7c3aed', marginBottom: 3 }}>{label}（單位{unit}）</div>
                         <div style={{ display: 'flex', gap: 6 }}>
-                          <input autoFocus type="text" value={newSize} onChange={e => setNewSize(e.target.value)}
-                            onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addSize(kind) } }}
-                            placeholder={kind === 'bag' ? '新尺寸（cm），例：15×25' : '新尺寸（mm），例：100×150'} aria-label={`新的${label}`}
-                            style={{ flex: 1, minWidth: 0, border: '1px solid #c4b5fd', background: '#fff', borderRadius: 8, padding: '6px 10px', fontFamily: 'inherit', fontSize: 14 }} />
-                          <button type="button" onClick={() => addSize(kind)} style={{ background: '#7c3aed', color: '#fff', border: 'none', borderRadius: 8, padding: '0 12px', fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit' }}>加入</button>
-                          <button type="button" onClick={() => setAddingSize(null)} title="收起" style={{ color: '#94a3b8', border: 'none', background: 'none', cursor: 'pointer', padding: '0 4px' }}>✕</button>
+                          <select value={value} onChange={e => pick(e.target.value)} aria-label={label}
+                            style={{ flex: 1, background: '#fff', border: value ? 'none' : '1px solid #f59e0b', borderRadius: 10, padding: '8px', fontFamily: 'inherit' }}>
+                            <option value="">選擇尺寸</option>
+                            {opts.map(s => <option key={s} value={s}>{s}</option>)}
+                            {extra && <option value={extra}>{extra}（已從清單刪除）</option>}
+                          </select>
+                          <button type="button" onClick={() => { setAddingSize(addingSize === kind ? null : kind); setNewSize('') }} aria-expanded={addingSize === kind}
+                            style={{ background: addingSize === kind ? '#ede9fe' : '#fff', border: '1px dashed #a78bfa', borderRadius: 10, padding: '0 10px', color: '#6d28d9', fontWeight: 700, cursor: 'pointer', fontSize: 13, fontFamily: 'inherit', whiteSpace: 'nowrap' }}>＋ 新增／刪除尺寸</button>
                         </div>
-                        <div style={{ fontSize: 12, color: '#7c3aed', margin: '8px 0 4px' }}>
-                          {opts.length ? '清單裡的尺寸（按 × 刪除，已下的訂單不受影響）：' : '清單裡還沒有尺寸'}
-                        </div>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                          {opts.map(s => (
-                            <span key={s} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 20, padding: '2px 4px 2px 10px', fontSize: 13, fontWeight: 700, color: '#5b21b6' }}>
-                              {s}{unit}
-                              <button type="button" onClick={() => deleteSize(kind, s)} aria-label={`刪除尺寸 ${s}`} title="從清單刪除"
-                                style={{ border: 'none', background: 'none', color: '#a78bfa', cursor: 'pointer', fontSize: 15, lineHeight: 1, padding: '0 4px' }}>×</button>
-                            </span>
-                          ))}
-                        </div>
+                        {addingSize === kind && (
+                          <div style={{ background: '#fff', border: '1px solid #ddd6fe', borderRadius: 10, padding: 8, marginTop: 6 }}>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <input autoFocus type="text" value={newSize} onChange={e => setNewSize(e.target.value)}
+                                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addSize(kind) } }}
+                                placeholder={kind === 'bag' ? '新尺寸（cm），例：15×25' : '新尺寸（mm），例：100×150'} aria-label={`新的${label}`}
+                                style={{ flex: 1, minWidth: 0, border: '1px solid #c4b5fd', background: '#fff', borderRadius: 8, padding: '6px 10px', fontFamily: 'inherit', fontSize: 14 }} />
+                              <button type="button" onClick={() => addSize(kind)} style={{ background: '#7c3aed', color: '#fff', border: 'none', borderRadius: 8, padding: '0 12px', fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit' }}>加入</button>
+                              <button type="button" onClick={() => setAddingSize(null)} title="收起" style={{ color: '#94a3b8', border: 'none', background: 'none', cursor: 'pointer', padding: '0 4px' }}>✕</button>
+                            </div>
+                            <div style={{ fontSize: 12, color: '#7c3aed', margin: '8px 0 4px' }}>
+                              {opts.length ? '清單裡的尺寸（按 × 刪除，已下的訂單不受影響）：' : '清單裡還沒有尺寸'}
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                              {opts.map(s => (
+                                <span key={s} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 20, padding: '2px 4px 2px 10px', fontSize: 13, fontWeight: 700, color: '#5b21b6' }}>
+                                  {s}{unit}
+                                  <button type="button" onClick={() => deleteSize(kind, s)} aria-label={`刪除尺寸 ${s}`} title="從清單刪除"
+                                    style={{ border: 'none', background: 'none', color: '#a78bfa', cursor: 'pointer', fontSize: 15, lineHeight: 1, padding: '0 4px' }}>×</button>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                )
-              }
-              // 💾 存成固定規格：清單沒有固定包材時，或這張單跟固定規格不一樣時才出現
-              const k = boxKind(formData.box_type), per = Number(formData.items_per_box) || 0
-              const diffs = fixed ? [
-                (Number(sp.g) || 0) !== (Number(formData.weight_per_bag) || 0) && '每袋重量',
-                ((sp.box || '') !== (formData.box_type || '') || (k && per > 0 && perBoxOf(sp, formData.box_type) !== per)) && '外箱／每箱袋數',
-                !samePack(pk, fixed) && '包材',
-              ].filter(Boolean) : []
-              const saveRow = nm && (!fixed || diffs.length > 0) && (
-                <div className="op-save-spec" style={{ borderTop: '1px dashed #c4b5fd', marginTop: 10, paddingTop: 8 }}>
-                  <div style={{ fontSize: 12, color: '#6d28d9', lineHeight: 1.6, marginBottom: 6 }}>
-                    {fixed
-                      ? `這張單的${diffs.join('、')}跟固定規格不一樣。特殊需求不用存；以後都要這樣才按：`
-                      : `「${nm}」是固定品項（不是客製品）的話，存起來，下次選它就自動帶入每袋重量、外箱、每箱袋數、包材：`}
-                  </div>
-                  <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <button type="button" onClick={saveFixedSpec} style={{ background: '#fff', border: '1px solid #7c3aed', color: '#6d28d9', borderRadius: 10, padding: '6px 12px', fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>💾 {fixed ? '更新固定規格' : '存成固定規格'}</button>
-                    {!savedItems.includes(nm) && (
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13, fontWeight: 800, color: '#92400e', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={specOem} onChange={e => setSpecOem(e.target.checked)} aria-label="新品項是代工品" style={{ width: 15, height: 15 }} />🏭 代工品（不進生產排程、庫存）
-                      </label>
-                    )}
-                  </div>
-                </div>
-              )
-              if (collapsed) return (
-                <div className="op-pack-fixed" style={{ background: '#f5f3ff', borderRadius: 16, padding: 14, marginBottom: 12 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: '#6d28d9', marginBottom: 6 }}>
-                    🛍 包材 <span style={{ fontWeight: 400, color: '#8b5cf6', fontSize: 12 }}>（「{nm}」的固定規格，已帶入）</span>
-                  </div>
-                  <div className="op-pack-sum" style={{ fontSize: 14, fontWeight: 800, color: '#5b21b6', background: '#fff', borderRadius: 10, padding: '8px 10px' }}>{packTxt(pk) || '不用內包裝、貼紙'}</div>
-                  <button type="button" onClick={() => setPackOpen(true)} aria-expanded={false} style={{ marginTop: 8, background: 'none', border: 'none', color: '#7c3aed', fontWeight: 800, fontSize: 13, cursor: 'pointer', padding: 0, fontFamily: 'inherit' }}>有特殊需求，展開調整 ▾</button>
-                  {saveRow}
-                </div>
-              )
-              return (
-                <div style={{ background: '#f5f3ff', borderRadius: 16, padding: 14, marginBottom: 12 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: '#6d28d9', marginBottom: 10 }}>
-                    🛍 包材 <span style={{ fontWeight: 400, color: '#8b5cf6', fontSize: 12 }}>（倉管在「包材準備」依這裡備料勾選）</span>
-                  </div>
-                  {fixed && (
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12, color: '#6d28d9', background: '#fff', borderRadius: 10, padding: '6px 10px', marginBottom: 8 }}>
-                      <span>固定規格：{packTxt(fixed) || '不用內包裝、貼紙'}</span>
-                      <button type="button" onClick={() => { setPack(Object.fromEntries(PACK_KEYS.map(key => [key, fixed[key] ?? (key === 'sticker' ? false : '')]))); setPackOpen(false) }}
-                        style={{ background: 'none', border: 'none', color: '#7c3aed', fontWeight: 800, fontSize: 12, cursor: 'pointer', padding: 0, fontFamily: 'inherit' }}>↩ 用固定規格（收起）</button>
+                    )
+                  }
+                  // 💾 存成固定規格：清單沒有固定包材時，或這張單跟固定規格不一樣時才出現
+                  const k = boxKind(formData.box_type), per = Number(formData.items_per_box) || 0
+                  const diffs = fixed ? [
+                    (Number(sp.g) || 0) !== (Number(formData.weight_per_bag) || 0) && '每袋重量',
+                    ((sp.box || '') !== (formData.box_type || '') || (k && per > 0 && perBoxOf(sp, formData.box_type) !== per)) && '外箱／每箱袋數',
+                    !samePack(pk, fixed) && '包材',
+                  ].filter(Boolean) : []
+                  const saveRow = nm && (!fixed || diffs.length > 0) && (
+                    <div className="op-save-spec" style={{ borderTop: '1px dashed #c4b5fd', marginTop: 10, paddingTop: 8 }}>
+                      <div style={{ fontSize: 12, color: '#6d28d9', lineHeight: 1.6, marginBottom: 6 }}>
+                        {fixed
+                          ? `這張單的${diffs.join('、')}跟固定規格不一樣。特殊需求不用存；以後都要這樣才按：`
+                          : `「${nm}」是固定品項（不是客製品）的話，存起來，下次選它就自動帶入每袋重量、外箱、每箱袋數、包材：`}
+                      </div>
+                      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <button type="button" onClick={saveFixedSpec} style={{ background: '#fff', border: '1px solid #7c3aed', color: '#6d28d9', borderRadius: 10, padding: '6px 12px', fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>💾 {fixed ? '更新固定規格' : '存成固定規格'}</button>
+                        {!savedItems.includes(nm) && (
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13, fontWeight: 800, color: '#92400e', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={specOem} onChange={e => setSpecOem(e.target.checked)} aria-label="新品項是代工品" style={{ width: 15, height: 15 }} />🏭 代工品（不進生產排程、庫存）
+                          </label>
+                        )}
+                      </div>
                     </div>
-                  )}
-                  <div style={{ fontSize: 12, color: '#7c3aed', marginBottom: 3 }}>內包裝</div>
-                  <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-                    <button type="button" onClick={() => setPack({ inner: pk.inner === '原包裝' ? '' : '原包裝' })} style={seg(pk.inner === '原包裝')} aria-pressed={pk.inner === '原包裝'}>{INNER_LABEL.原包裝}</button>
-                    <button type="button" onClick={() => setPack({ inner: pk.inner === '真空袋' ? '' : '真空袋' })} style={seg(pk.inner === '真空袋')} aria-pressed={pk.inner === '真空袋'}>{INNER_LABEL.真空袋}</button>
-                  </div>
-                  {pk.inner === '真空袋' && sizeRow('bag', '真空袋尺寸', 'cm', pk.bagSize, v => setPack({ bagSize: v }))}
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#fff', padding: '7px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: pk.sticker ? 8 : 0 }}>
-                    <input type="checkbox" checked={!!pk.sticker} style={{ width: 15, height: 15 }}
-                      onChange={e => setPack({ sticker: e.target.checked, stickerSize: e.target.checked && !pk.stickerSize ? defSticker() : pk.stickerSize })} />
-                    <span style={{ fontSize: 13, fontWeight: 700, color: '#b45309' }}>🏷 要貼紙（外銷成分貼、營業用標籤…）</span>
-                  </label>
-                  {pk.sticker && (
-                    <>
-                      {sizeRow('sticker', '貼紙尺寸', 'mm', pk.stickerSize, v => setPack({ stickerSize: v }))}
-                      <div style={{ fontSize: 12, color: '#7c3aed', marginBottom: 3 }}>印製方式</div>
-                      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-                        <button type="button" onClick={() => setPack({ stickerPrint: '送印' })} style={seg(pk.stickerPrint === '送印')} aria-pressed={pk.stickerPrint === '送印'}>送印</button>
-                        <button type="button" onClick={() => setPack({ stickerPrint: '自印' })} style={seg(pk.stickerPrint === '自印')} aria-pressed={pk.stickerPrint === '自印'}>自印</button>
+                  )
+                  if (collapsed) return (
+                    <div className="op-pack-fixed" style={{ background: '#f5f3ff', borderRadius: 16, padding: 14, marginBottom: 12 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: '#6d28d9', marginBottom: 6 }}>
+                        🛍 包材 <span style={{ fontWeight: 400, color: '#8b5cf6', fontSize: 12 }}>（「{nm}」的固定規格，已帶入）</span>
                       </div>
-                      <input type="text" value={pk.stickerNote} onChange={e => setPack({ stickerNote: e.target.value })} placeholder="貼紙內容（例：英文成分貼、日文成分貼、營業用標籤）" aria-label="貼紙內容"
-                        style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', fontSize: 13 }} />
-                    </>
+                      <div className="op-pack-sum" style={{ fontSize: 14, fontWeight: 800, color: '#5b21b6', background: '#fff', borderRadius: 10, padding: '8px 10px' }}>{packTxt(pk) || '不用內包裝、貼紙'}</div>
+                      <button type="button" onClick={() => setPackOpen(true)} aria-expanded={false} style={{ marginTop: 8, background: 'none', border: 'none', color: '#7c3aed', fontWeight: 800, fontSize: 13, cursor: 'pointer', padding: 0, fontFamily: 'inherit' }}>有特殊需求，展開調整 ▾</button>
+                      {saveRow}
+                    </div>
+                  )
+                  return (
+                    <div style={{ background: '#f5f3ff', borderRadius: 16, padding: 14, marginBottom: 12 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: '#6d28d9', marginBottom: 10 }}>
+                        🛍 包材 <span style={{ fontWeight: 400, color: '#8b5cf6', fontSize: 12 }}>（倉管在「包材準備」依這裡備料勾選）</span>
+                      </div>
+                      {fixed && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12, color: '#6d28d9', background: '#fff', borderRadius: 10, padding: '6px 10px', marginBottom: 8 }}>
+                          <span>固定規格：{packTxt(fixed) || '不用內包裝、貼紙'}</span>
+                          <button type="button" onClick={() => { setPack(Object.fromEntries(PACK_KEYS.map(key => [key, fixed[key] ?? (key === 'sticker' ? false : '')]))); setPackOpen(false) }}
+                            style={{ background: 'none', border: 'none', color: '#7c3aed', fontWeight: 800, fontSize: 12, cursor: 'pointer', padding: 0, fontFamily: 'inherit' }}>↩ 用固定規格（收起）</button>
+                        </div>
+                      )}
+                      <div style={{ fontSize: 12, color: '#7c3aed', marginBottom: 3 }}>內包裝</div>
+                      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                        <button type="button" onClick={() => setPack({ inner: pk.inner === '原包裝' ? '' : '原包裝' })} style={seg(pk.inner === '原包裝')} aria-pressed={pk.inner === '原包裝'}>{INNER_LABEL.原包裝}</button>
+                        <button type="button" onClick={() => setPack({ inner: pk.inner === '真空袋' ? '' : '真空袋' })} style={seg(pk.inner === '真空袋')} aria-pressed={pk.inner === '真空袋'}>{INNER_LABEL.真空袋}</button>
+                      </div>
+                      {pk.inner === '真空袋' && sizeRow('bag', '真空袋尺寸', 'cm', pk.bagSize, v => setPack({ bagSize: v }))}
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#fff', padding: '7px 10px', borderRadius: 10, cursor: 'pointer', marginBottom: pk.sticker ? 8 : 0 }}>
+                        <input type="checkbox" checked={!!pk.sticker} style={{ width: 15, height: 15 }}
+                          onChange={e => setPack({ sticker: e.target.checked, stickerSize: e.target.checked && !pk.stickerSize ? defSticker() : pk.stickerSize })} />
+                        <span style={{ fontSize: 13, fontWeight: 700, color: '#b45309' }}>🏷 要貼紙（外銷成分貼、營業用標籤…）</span>
+                      </label>
+                      {pk.sticker && (
+                        <>
+                          {sizeRow('sticker', '貼紙尺寸', 'mm', pk.stickerSize, v => setPack({ stickerSize: v }))}
+                          <div style={{ fontSize: 12, color: '#7c3aed', marginBottom: 3 }}>印製方式</div>
+                          <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                            <button type="button" onClick={() => setPack({ stickerPrint: '送印' })} style={seg(pk.stickerPrint === '送印')} aria-pressed={pk.stickerPrint === '送印'}>送印</button>
+                            <button type="button" onClick={() => setPack({ stickerPrint: '自印' })} style={seg(pk.stickerPrint === '自印')} aria-pressed={pk.stickerPrint === '自印'}>自印</button>
+                          </div>
+                          <input type="text" value={pk.stickerNote} onChange={e => setPack({ stickerNote: e.target.value })} placeholder="貼紙內容（例：英文成分貼、日文成分貼、營業用標籤）" aria-label="貼紙內容"
+                            style={{ width: '100%', background: '#fff', border: 'none', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', fontSize: 13 }} />
+                        </>
+                      )}
+                      {saveRow}
+                    </div>
+                  )
+                })()}
+              </>}
+            </div>
+
+            {/* 8. 已確認的單：客戶指定生產區間、排程生產日（＋桶數）、出貨日、到貨日、結帳方式、付款日 → 交期、併櫃 */}
+            {!formIsPre && <>
+              {renderFormWin()}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
+                <div>
+                  <div style={{ fontSize: 13, color: '#059669', fontWeight: 700, marginBottom: 4 }}>排程生產日</div>
+                  <input type="date" name="scheduled_date" value={formData.scheduled_date} onChange={handleInputChange} aria-label="排程生產日" style={{ width: '100%', background: '#f0fdf4', border: 'none', borderRadius: 12, padding: '10px', fontFamily: 'inherit' }} />
+                  {formData.scheduled_date && (
+                    <input type="number" min="0" step="0.5" name="barrels" value={formData.barrels || ''} onChange={handleInputChange} aria-label="桶數" placeholder={`桶數（自動 ${barrelInfo(formData).barrels || '—'}）`}
+                      style={{ width: '100%', marginTop: 6, background: '#f0fdf4', border: 'none', borderRadius: 12, padding: '8px 10px', fontFamily: 'inherit', fontSize: 14 }} />
                   )}
-                  {saveRow}
                 </div>
-              )
-            })()}
+                <div>
+                  <div style={{ fontSize: 13, color: '#ef4444', fontWeight: 700, marginBottom: 4 }}>出貨日<span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 12 }}>（可先空著）</span></div>
+                  <input type="date" name="target_date" value={formData.target_date} onChange={handleInputChange} aria-label="出貨日" style={{ width: '100%', background: '#fef2f2', border: 'none', borderRadius: 12, padding: '10px', fontFamily: 'inherit' }} />
+                </div>
+              </div>
+              {renderArrive({ ship: formData.target_date, arrive: formData.arrive, merge: formData.merge }, patch => setFormData(p => ({ ...p, ...patch })), parentOf(formData))}
+              {renderPay({ payDate: formData.payDate, leadDays: formData.leadDays, ship: formData.target_date, terms: formData.terms, termsSave: formData.termsSave }, patch => setFormData(p => ({ ...p, ...patch })), formData.customer_name)}
+              {renderMerge({ ...EMPTY_MERGE, ...(formData.merge || {}) }, setMerge, formData.target_date, true)}
+            </>}
 
-            {/* 9. 日期：大概什麼時候做（代工、預排時）／客戶指定生產區間（確認訂單後才改這裡）、排程生產日、出貨日（不知道可以先空著）、付款日 → 交期、併櫃 */}
-            {formIsPre && formOem && (
-              <div className="op-prodhint" style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 14, padding: '10px 12px', marginBottom: 10 }}>
-                <div style={{ fontSize: 13, color: '#92400e', fontWeight: 800, marginBottom: 6 }}>🗓 大概什麼時候做 <span style={{ fontWeight: 400, color: '#a16207', fontSize: 12 }}>（代工：客戶怎麼說就怎麼寫；選填）</span></div>
-                <input type="text" name="prodHint" value={formData.prodHint || ''} onChange={handleInputChange} maxLength={20} placeholder="例：月底、12 月上旬" aria-label="大概什麼時候做" style={{ width: '100%', background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px 10px', fontFamily: 'inherit', fontSize: 15 }} />
-                <div style={{ fontSize: 12, color: '#a16207', marginTop: 6 }}>客戶給了幾號～幾號，到卡片上按「確認訂單」時再填生產區間。</div>
-              </div>
-            )}
-            {formShowWin && (
-            <div className="op-prodwin" style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 14, padding: '10px 12px', marginBottom: 10 }}>
-              <div style={{ fontSize: 13, color: '#92400e', fontWeight: 800, marginBottom: 6 }}>🗓 客戶指定生產區間 <span style={{ fontWeight: 400, color: '#a16207', fontSize: 12 }}>（生產排程科在這幾天內排；客戶改日期就改這裡）</span></div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto minmax(0,1fr)', gap: 6, alignItems: 'center' }}>
-                <input type="date" name="prodFrom" value={formData.prodFrom || ''} onChange={handleInputChange} aria-label="生產區間開始" style={{ width: '100%', minWidth: 0, background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px', fontFamily: 'inherit', fontSize: 15 }} />
-                <span style={{ color: '#a16207', fontWeight: 800 }}>～</span>
-                <input type="date" name="prodTo" value={formData.prodTo || ''} onChange={handleInputChange} aria-label="生產區間結束" style={{ width: '100%', minWidth: 0, background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px', fontFamily: 'inherit', fontSize: 15 }} />
-              </div>
-              {formData.prodFrom && formData.scheduled_date && (formData.scheduled_date < formData.prodFrom || formData.scheduled_date > formData.prodTo) && (
-                <div style={{ color: '#dc2626', fontWeight: 800, fontSize: 13, marginTop: 6 }}>⚠ 排程生產日不在客戶指定的區間</div>
-              )}
-            </div>
-            )}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
-              <div>
-                <div style={{ fontSize: 13, color: '#059669', fontWeight: 700, marginBottom: 4 }}>排程生產日</div>
-                <input type="date" name="scheduled_date" value={formData.scheduled_date} onChange={handleInputChange} aria-label="排程生產日" style={{ width: '100%', background: '#f0fdf4', border: 'none', borderRadius: 12, padding: '10px', fontFamily: 'inherit' }} />
-                {!formIsPre && formData.scheduled_date && (
-                  <input type="number" min="0" step="0.5" name="barrels" value={formData.barrels || ''} onChange={handleInputChange} aria-label="桶數" placeholder={`桶數（自動 ${barrelInfo(formData).barrels || '—'}）`}
-                    style={{ width: '100%', marginTop: 6, background: '#f0fdf4', border: 'none', borderRadius: 12, padding: '8px 10px', fontFamily: 'inherit', fontSize: 14 }} />
-                )}
-              </div>
-              <div>
-                <div style={{ fontSize: 13, color: '#ef4444', fontWeight: 700, marginBottom: 4 }}>{formIsPre ? '預計出貨日' : '出貨日'}<span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 12 }}>（可先空著）</span></div>
-                <input type="date" name="target_date" value={formData.target_date} onChange={handleInputChange} aria-label={formIsPre ? '預計出貨日' : '出貨日'} style={{ width: '100%', background: '#fef2f2', border: 'none', borderRadius: 12, padding: '10px', fontFamily: 'inherit' }} />
-              </div>
-            </div>
-            {renderArrive({ ship: formData.target_date, arrive: formData.arrive, merge: formData.merge }, patch => setFormData(p => ({ ...p, ...patch })), parentOf(formData))}
-            {renderPay({ payDate: formData.payDate, leadDays: formData.leadDays, ship: formData.target_date, terms: formData.terms, termsSave: formData.termsSave }, patch => setFormData(p => ({ ...p, ...patch })), formData.customer_name)}
-            {renderMerge({ ...EMPTY_MERGE, ...(formData.merge || {}) }, setMerge, formData.target_date, true)}
-
+            {/* 存檔（排第一個：在欄位裡按 Enter 就是存檔）、存好再加一個品項、取消 */}
             <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" onClick={closeForm} style={{ flex: 1, padding: '12px', background: '#f1f5f9', border: 'none', borderRadius: 14, fontWeight: 700, color: '#64748b', cursor: 'pointer' }}>取消</button>
-              {!editingOrderId && formData.is_mixed_box ? (
-                <div style={{ flex: 2.5, display: 'flex', gap: 6 }}>
-                  <button type="submit" onClick={() => { submitActionRef.current = 'continue' }} style={{ flex: 1, padding: '12px', background: '#fef3c7', border: 'none', borderRadius: 14, fontWeight: 700, color: '#92400e', cursor: 'pointer' }}>儲存續打</button>
-                  <button type="submit" onClick={() => { submitActionRef.current = 'finish' }} style={{ flex: 1, padding: '12px', background: '#1e293b', color: '#fff', border: 'none', borderRadius: 14, fontWeight: 700, cursor: 'pointer' }}>完成裝箱</button>
-                </div>
-              ) : (
-                <button type="submit" onClick={() => { submitActionRef.current = 'normal' }} style={{ flex: 2.5, padding: '12px', background: '#1e293b', color: '#fff', border: 'none', borderRadius: 14, fontWeight: 900, cursor: 'pointer' }}>確認儲存</button>
-              )}
+              <button type="button" onClick={closeForm} style={{ flex: 1, padding: '12px', background: '#f1f5f9', border: 'none', borderRadius: 14, fontWeight: 700, color: '#64748b', cursor: 'pointer', fontFamily: 'inherit' }}>取消</button>
+              <button type="submit" className="op-save" onClick={() => { submitActionRef.current = 'normal' }} style={{ flex: 2.5, padding: '12px', background: '#1e293b', color: '#fff', border: 'none', borderRadius: 14, fontWeight: 900, fontSize: 15, cursor: 'pointer', fontFamily: 'inherit' }}>存檔</button>
             </div>
+            {!editingOrderId && (
+              <button type="submit" className="op-save-next" onClick={() => { submitActionRef.current = 'continue' }}
+                style={{ width: '100%', marginTop: 8, padding: '10px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 14, fontWeight: 800, color: '#92400e', cursor: 'pointer', fontFamily: 'inherit' }}>
+                ＋ 存好，再加一個品項<span style={{ fontWeight: 400, fontSize: 12 }}>（客戶、日期留著）</span>
+              </button>
+            )}
+            {/* 刪除（建錯單才用）：預排卡片上沒有刪除鍵，放在改單最下面 */}
+            {editingOrderId && formIsPre && (
+              <div style={{ marginTop: 16, paddingTop: 10, borderTop: '1px dashed #fecaca', textAlign: 'center' }}>
+                <button type="button" className="op-form-delete" onClick={async () => { if (await deleteOrder(editingOrderId)) closeForm() }}
+                  style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 700, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit', padding: '4px 8px' }}>
+                  🗑 刪除這筆（建錯單才用，刪了救不回來）
+                </button>
+              </div>
+            )}
           </form>
         </div>
       )}

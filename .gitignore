@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+.env.local
+.preview/
+# 鎖檔不進 repo（Vercel 照 package.json 裝，跟以前一樣）
+package-lock.json
