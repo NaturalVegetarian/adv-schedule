@@ -22,23 +22,20 @@ export default function PickingPage() {
   const types = useMemo(() => {
     const base = new Date(orderDate.replace(/\//g, '-'))
     if (isNaN(base.getTime())) return []
+    // 全部從「打單日之後的第一個週一」往後推：打單日 12/4（週五）→ 12/7
     const nMon = getNextDow(base, 1)
-    const nTue = getNextDow(base, 2)
-    const nWed = getNextDow(base, 3)
-    const nFri = new Date(nMon); nFri.setDate(nMon.getDate() + 4)
-    const nSat = new Date(nMon); nSat.setDate(nMon.getDate() + 5)
-    const nMon2 = new Date(nMon); nMon2.setDate(nMon.getDate() + 7)
-    const nTue2 = new Date(nTue); nTue2.setDate(nTue.getDate() + 7)
-    const nWed2 = new Date(nWed); nWed2.setDate(nWed.getDate() + 7)
+    const day = n => { const d = new Date(nMon); d.setDate(nMon.getDate() + n); return d }
+    const W = [4, 10] // 生產工單：下週五～下下週四（12/11～12/17）
 
     return [
-      { key:'work',   label: orderName, isWork: true,  s: nMon, e: nSat,  note:'建立日期', wh: [] },
-      { key:'dry',    label:'乾粉',      isWork: false, s: nMon, e: nFri,  note:'領出日期', wh:[{code:'B2N2',name:'乾粉儲藏庫'}] },
-      { key:'pkg',    label:'包材',      isWork: false, s: nMon, e: nFri,  note:'領出日期', wh:[{code:'A2N3',name:'貼紙包裝區'}] },
-      { key:'cold',   label:'冷藏',      isWork: false, s: nTue, e: nMon2, note:'領出日期', wh:[{code:'A1C1',name:'原料冷藏庫'}] },
-      { key:'norm',   label:'常溫',      isWork: false, s: nTue, e: nMon2, note:'領出日期', wh:[{code:'A2N1',name:'元次料常溫庫'}] },
-      { key:'add',    label:'添加物',    isWork: false, s: nTue, e: nMon2, note:'領出日期', wh:[{code:'A2N5',name:'食品添加物區'}] },
-      { key:'freeze', label:'冷凍',      isWork: false, s: nWed, e: nTue2, note:'領出日期', wh:[{code:'A1C3',name:'原料冷凍庫'}] },
+      { key:'work',   label: orderName, isWork: true,  s: day(W[0]), e: day(W[1]), note:'建立日期', wh: [] },
+      { key:'dry',    label:'乾粉',      isWork: false, s: day(0), e: day(4), note:'領出日期', wh:[{code:'B2N2',name:'乾粉儲藏庫'}] },   // 12/7～12/11
+      { key:'pkg',    label:'包材',      isWork: false, s: day(0), e: day(4), note:'領出日期', wh:[{code:'A2N3',name:'貼紙包裝區'}] },   // 12/7～12/11
+      { key:'cold',   label:'冷藏',      isWork: false, s: day(1), e: day(7), note:'領出日期', wh:[{code:'A1C1',name:'原料冷藏庫'}] },   // 12/8～12/14
+      { key:'norm',   label:'常溫',      isWork: false, s: day(1), e: day(7), note:'領出日期', wh:[{code:'A2N1',name:'元次料常溫庫'}] }, // 12/8～12/14
+      // 添加物：生產日的前一天要領好 → 生產工單的日期各往前一天（12/10～12/16）
+      { key:'add',    label:'添加物',    isWork: false, s: day(W[0] - 1), e: day(W[1] - 1), note:'領出日期（生產日前一天要領好）', wh:[{code:'A2N5',name:'食品添加物區'}] },
+      { key:'freeze', label:'冷凍',      isWork: false, s: day(2), e: day(8), note:'領出日期', wh:[{code:'A1C3',name:'原料冷凍庫'}] },   // 12/9～12/15
     ]
   }, [orderDate, orderName])
 
