@@ -11,18 +11,31 @@ function getNextDow(base, dow) {
 }
 function fmtMD(d) { return (d.getMonth()+1) + '/' + d.getDate() }
 function fmtWD(d) { return '週' + WD[d.getDay()] }
+function fmtYMD(d) { return d.getFullYear() + '/' + (d.getMonth()+1) + '/' + d.getDate() }
+// 本次應排程日一定是禮拜五：預設＝今天以前最近的禮拜五（禮拜一才排，也是選上週五）
+function lastFriday(from = new Date()) {
+  const d = new Date(from.getFullYear(), from.getMonth(), from.getDate())
+  d.setDate(d.getDate() - (d.getDay() + 2) % 7)
+  return d
+}
 
 const ICONS = { work:'📋', dry:'🧂', pkg:'📦', cold:'🧊', norm:'🌡️', add:'🧪', freeze:'❄️' }
 
 export default function PickingPage() {
-  const [orderDate, setOrderDate] = useState('2026/5/8')
+  // 可以選的禮拜五：最近的禮拜五（第 9 個）往前 8 週、往後 4 週
+  const fridays = useMemo(() => {
+    const f = lastFriday()
+    return Array.from({ length: 13 }, (_, i) => { const d = new Date(f); d.setDate(f.getDate() + (i - 8) * 7); return fmtYMD(d) })
+  }, [])
+  const [orderDate, setOrderDate] = useState(() => fmtYMD(lastFriday()))
   const [orderName, setOrderName] = useState('生產工單')
   const [copied, setCopied] = useState('')
 
   const types = useMemo(() => {
-    const base = new Date(orderDate.replace(/\//g, '-'))
+    const [y, m, dd] = orderDate.split('/').map(Number)
+    const base = new Date(y, m - 1, dd)
     if (isNaN(base.getTime())) return []
-    // 全部從「打單日之後的第一個週一」往後推：打單日 12/4（週五）→ 12/7
+    // 全部從本次應排程日（禮拜五）後面的週一往後推：12/4（五）→ 12/7
     const nMon = getNextDow(base, 1)
     const day = n => { const d = new Date(nMon); d.setDate(nMon.getDate() + n); return d }
     const W = [4, 10] // 生產工單：下週五～下下週四（12/11～12/17）
@@ -52,8 +65,11 @@ export default function PickingPage() {
         <div className="card-title" style={{ marginBottom: 10 }}>輸入工單資訊</div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
           <div>
-            <div style={{ fontSize: 15, color: '#94a3b8', marginBottom: 4, fontWeight: 700 }}>工單打單日</div>
-            <input type="text" value={orderDate} onChange={e => setOrderDate(e.target.value)} className="inp" placeholder="2026/5/8" />
+            <div style={{ fontSize: 15, color: '#94a3b8', marginBottom: 4, fontWeight: 700 }}>本次應排程日（禮拜五）</div>
+            <select value={orderDate} onChange={e => setOrderDate(e.target.value)} className="inp" style={{ appearance: 'auto' }} aria-label="本次應排程日（禮拜五）">
+              {fridays.map((f, i) => <option key={f} value={f}>{f}（五）{i === 8 ? '　最近的禮拜五' : ''}</option>)}
+            </select>
+            <div style={{ fontSize: 13, color: '#94a3b8', marginTop: 4 }}>只能選禮拜五；晚幾天才排，也選原本那個禮拜五</div>
           </div>
           <div>
             <div style={{ fontSize: 15, color: '#94a3b8', marginBottom: 4, fontWeight: 700 }}>工單名稱</div>
