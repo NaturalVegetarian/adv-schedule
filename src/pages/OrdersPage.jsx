@@ -289,7 +289,7 @@ export default function OrdersPage({ user }) {
   const [statusModal, setStatusModal] = useState(null) // {order, nextStatus, label}
   const [confWin, setConfWin] = useState({ from: '', to: '', open: false }) // 確認訂單時填的客戶指定生產區間（代工）
   const [statusDate, setStatusDate] = useState('')
-  const [statusBarrels, setStatusBarrels] = useState('') // 排入行程：幾桶（Google 日曆標題「里仁剝皮*4桶」）
+  const [statusBarrels, setStatusBarrels] = useState('') // 排入行程：幾桶（Google 日曆標題：代工「里仁剝皮*4」、自家「素花*4桶」）
   const [prodCfg, setProdCfg] = useState({ ppb: DEFAULT_PPB, conv: DEFAULT_CONV, flavors: [...DEFAULT_MAIN, ...DEFAULT_SUB] }) // 生產排程頁的每桶幾包、包數換算、口味清單
   const submitActionRef = useRef('normal')
   const savingRef = useRef(false) // 存檔中：連按兩次不會存成兩筆
@@ -371,9 +371,15 @@ export default function OrdersPage({ user }) {
     return { f, short, ppb, packs: Math.round(packs * 100) / 100, barrels: packs > 0 ? Math.ceil(packs / ppb - 1e-9) : 0 }
   }
   const barrelsOf = o => Number(o?.cs?.barrels) || barrelInfo(o).barrels // 排入行程填的優先，沒填就自動算
-  const prodCalTitle = (o, n) => { // 生產排程的 Google 日曆標題：里仁剝皮*4桶（算不出桶數：品名*90箱）
-    const bi = barrelInfo(o), ap = isApprox(o) ? '約' : '', boxes = getBoxCount(o)
-    return n ? `${bi.short}*${ap}${n}桶` : `${o.item_name || o.itemName || ''}*${ap}${boxes ? `${boxes}箱` : `${Number(o.quantity) || 0}袋`}`
+  // 生產排程的 Google 日曆標題
+  // 代工品：跟生產排程頁一樣「里仁剝皮*4」，不寫約、桶；品名開頭就是自家口味（剝皮辣椒水餃）用完整品名，免得跟自家的「剝皮*4」一樣
+  // 自家口味的客訂：「素花*4桶」（數量是大概的：素花*約4桶），跟生產排程頁自己排的「素花*4」分得出來
+  // 算不出桶數：品名*90箱／品名*800袋
+  const prodCalTitle = (o, n) => {
+    const bi = barrelInfo(o), oem = isOemOrder(o, itemSpecs), ap = isApprox(o) && !oem ? '約' : '', boxes = getBoxCount(o)
+    const item = o.item_name || o.itemName || ''
+    if (n && oem) return `${bi.f && bi.short !== bi.f ? bi.short : item}*${n}`
+    return n ? `${bi.short}*${ap}${n}桶` : `${item}*${ap}${boxes ? `${boxes}箱` : `${Number(o.quantity) || 0}袋`}`
   }
   const saveOrderConfig = async patch => {
     const next = { itemSpecs, places, custTerms, ...patch }
@@ -957,7 +963,7 @@ export default function OrdersPage({ user }) {
     const cal = list.map(o => o.cs || {}).find(c => c.calAt && c.calDate === td) || null
     return { list, pre, td, title, details, url: td ? gcalUrl(title, td, details) : '', cal, m }
   }
-  // ── 生產排程的 Google 日曆（等待排程）：標題跟生產排程頁一樣「里仁剝皮*4桶」；內容 品項、客戶、數量、日期、詳情 ──
+  // ── 生產排程的 Google 日曆（等待排程）：標題：代工跟生產排程頁一樣「里仁剝皮*4」、自家口味「素花*4桶」；內容 品項、客戶、數量、日期、詳情 ──
   const prodCalInfo = o => {
     const date = toIso(o.scheduled_date || o.scheduledDate)
     const item = o.item_name || o.itemName || ''
