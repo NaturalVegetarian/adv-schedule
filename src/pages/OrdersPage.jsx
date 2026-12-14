@@ -289,6 +289,8 @@ export default function OrdersPage({ user }) {
   const [statusModal, setStatusModal] = useState(null) // {order, nextStatus, label}
   const [confWin, setConfWin] = useState({ from: '', to: '', open: false }) // 確認訂單時填的客戶指定生產區間（代工）
   const [statusDate, setStatusDate] = useState('')
+  const [prepQty, setPrepQty] = useState('') // 完成備貨：實際數量（袋；空白＝跟訂單一樣）→ cs.prepQty
+  const [prepNote, setPrepNote] = useState('') // 完成備貨：備註 → cs.prepNote
   const [statusBarrels, setStatusBarrels] = useState('') // 排入行程：幾桶（Google 日曆標題：代工「里仁剝皮*4」、自家「素花*4桶」）
   const [prodCfg, setProdCfg] = useState({ ppb: DEFAULT_PPB, conv: DEFAULT_CONV, flavors: [...DEFAULT_MAIN, ...DEFAULT_SUB] }) // 生產排程頁的每桶幾包、包數換算、口味清單
   const submitActionRef = useRef('normal')
@@ -879,6 +881,7 @@ export default function OrdersPage({ user }) {
       setStatusBarrels(String(barrelsOf(o) || ''))
     }
     else setStatusDate(formatDate(new Date()))
+    if (o.status === 'scheduled') { setPrepQty(o.cs?.prepQty != null ? String(o.cs.prepQty) : ''); setPrepNote(o.cs?.prepNote || '') }
     setStatusModal({ order: o, nextStatus: STATES[idx + 1], label: NEXT_ACTION[o.status] })
   }
   // ── 出貨安排（確認訂單、🚚 定出貨日共用）：付款日 → 交期、併櫃、出貨日 ──
@@ -1727,6 +1730,11 @@ export default function OrdersPage({ user }) {
                           </span>
                         )}
                         {o.notes && <span style={{ fontSize: 12, background: '#f8fafc', color: '#475569', padding: '2px 8px', borderRadius: 6 }}>📝 {o.notes}</span>}
+                        {o.cs?.prepQty != null && (() => { // 完成備貨填的實際數量（跟訂單不一樣才有）
+                          const d = Number(o.cs.prepQty) - (Number(o.quantity) || 0)
+                          return <span className="op-prep-chip" style={{ fontSize: 12, background: '#fffbeb', color: '#92400e', border: '1px solid #fde68a', padding: '1px 8px', borderRadius: 6, fontWeight: 800 }}>📦 實際備貨 {o.cs.prepQty} 袋（比訂單{d < 0 ? '少' : '多'} {Math.abs(d)} 袋）</span>
+                        })()}
+                        {o.cs?.prepNote && <span className="op-prep-note" style={{ fontSize: 12, background: '#f0fdf4', color: '#166534', padding: '2px 8px', borderRadius: 6 }}>📦 備貨備註：{o.cs.prepNote}</span>}
                       </div>
                       {showChecklist && (
                         <div style={{ background: '#faf5ff', border: '1px solid #e9d5ff', borderRadius: 12, padding: '8px 10px', marginBottom: 8 }}>
@@ -1912,6 +1920,22 @@ export default function OrdersPage({ user }) {
               {statusErr && <div style={{ color: '#dc2626', fontSize: 13, fontWeight: 700, marginTop: 6 }}>{statusErr}</div>}
             </div>
             )}
+            {statusModal.order.status === 'scheduled' && (() => { // 完成備貨：實際數量（沒填＝跟訂單一樣）、備註
+              const want = Number(statusModal.order.quantity) || 0, got = prepQty === '' ? null : Number(prepQty)
+              const diff = got == null || !Number.isFinite(got) ? 0 : got - want
+              return (
+                <div style={{ marginBottom: 16 }}>
+                  <div style={{ fontSize: 13, color: '#94a3b8', fontWeight: 700, marginBottom: 6 }}>實際備貨數量（袋）</div>
+                  <input type="number" inputMode="numeric" min="0" value={prepQty} onChange={e => { setPrepQty(e.target.value); setStatusErr('') }} aria-label="實際備貨數量（袋）"
+                    placeholder={`沒填＝跟訂單一樣 ${want} 袋`}
+                    style={{ width: '100%', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px', fontFamily: 'inherit', fontSize: 15 }} />
+                  {diff !== 0 && <div className="op-prep-diff" style={{ fontSize: 13, fontWeight: 800, color: '#b45309', marginTop: 6 }}>比訂單{diff < 0 ? '少' : '多'} {Math.abs(diff)} 袋</div>}
+                  <div style={{ fontSize: 13, color: '#94a3b8', fontWeight: 700, margin: '12px 0 6px' }}>備註</div>
+                  <textarea value={prepNote} onChange={e => setPrepNote(e.target.value)} rows="2" maxLength={200} aria-label="完成備貨備註" placeholder="例：破袋 3 包，少的下次補"
+                    style={{ width: '100%', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px', fontFamily: 'inherit', fontSize: 15, resize: 'vertical' }} />
+                </div>
+              )
+            })()}
             {statusModal.order.status === 'pending' && (() => { // 桶數：自動算、可以改；Google 日曆標題跟著寫
               const so = statusModal.order, bi = barrelInfo(so), nb = Number(statusBarrels) || 0
               return (
@@ -1934,6 +1958,14 @@ export default function OrdersPage({ user }) {
                   updateData.scheduled_date = statusDate
                   const nb = Number(statusBarrels) || 0, cs = { ...(o.cs || {}) }
                   if (nb > 0) cs.barrels = nb; else delete cs.barrels
+                  updateData.cs = cs
+                }
+                if (o.status === 'scheduled') { // 完成備貨：記日期、誰；實際數量跟訂單不一樣才記
+                  const q = prepQty === '' ? null : Number(prepQty)
+                  if (q != null && (!Number.isFinite(q) || q < 0)) { setStatusErr('實際數量請填 0 以上的數字（跟訂單一樣就空著）'); return }
+                  const cs = { ...(o.cs || {}), preparedAt: statusDate, preparedBy: me }
+                  if (q != null && q !== Number(o.quantity)) cs.prepQty = q; else delete cs.prepQty
+                  if (prepNote.trim()) cs.prepNote = prepNote.trim(); else delete cs.prepNote
                   updateData.cs = cs
                 }
                 if (o.status === 'preorder') { // 確認訂單：出貨日可以先空著；記下誰、什麼時候確認；付款日、併櫃一起存
