@@ -149,7 +149,7 @@ window.addEventListener('message', async e => {
 | `qtyApprox` | 數量是大概的（約） | 新增、改單 |
 | `barrels` | 桶數（沒有＝自動算） | 排入行程、改單 |
 | `preparedAt`／`preparedBy` | 完成備貨日期、誰按的（2026-12-14 起才有記） | 完成備貨 |
-| `prepQty` | 實際備貨數量（袋；跟訂單不一樣才記，只是記錄，不改訂單、庫存）→「確認出貨」卡片顯示「📦 實際備貨 195 袋（比訂單少 5 袋）」 | 完成備貨 |
+| `prepQty` | 實際備貨數量（袋；跟訂單不一樣、或訂單是「約」才記；不改 `quantity`、庫存、日曆）→ 卡片把原本的數量劃掉、大字顯示實際數量，箱數、整批合計也用它（`actualOf`） | 完成備貨 |
 | `prepNote` | 完成備貨的備註 →卡片「📦 備貨備註」 | 完成備貨 |
 | `prodCalAt`／`prodCalDate` | 生產日曆已加（時間、哪天） | 加生產日曆 |
 | `shipSetAt`／`shipSetBy` | 定出貨日時間／人 | 定出貨日 |

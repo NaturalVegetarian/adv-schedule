@@ -789,6 +789,13 @@ export default function OrdersPage({ user }) {
   }
 
 
+  // 完成備貨填了實際數量 → 卡片、整批合計改用實際數量（不再是「約」）；箱數照每箱袋數重算
+  const prepQtyOf = o => (o?.cs?.prepQty != null && Number.isFinite(Number(o.cs.prepQty)) ? Number(o.cs.prepQty) : null)
+  const actualOf = o => {
+    const q = prepQtyOf(o)
+    if (q == null) return o
+    return { ...o, quantity: q, box_count: 0, items_per_box: o.items_per_box || o.itemsPerBox || o.box_qty_each || 0, cs: { ...o.cs, qtyApprox: false } }
+  }
   // 計算單筆訂單的箱數
   const getBoxCount = o => {
     if (o.box_count > 0) return o.box_count  // 直接下箱數
@@ -881,7 +888,7 @@ export default function OrdersPage({ user }) {
       setStatusBarrels(String(barrelsOf(o) || ''))
     }
     else setStatusDate(formatDate(new Date()))
-    if (o.status === 'scheduled') { setPrepQty(o.cs?.prepQty != null ? String(o.cs.prepQty) : ''); setPrepNote(o.cs?.prepNote || '') }
+    if (o.status === 'scheduled') { setPrepQty(String(o.cs?.prepQty ?? o.quantity ?? '')); setPrepNote(o.cs?.prepNote || '') } // 先帶訂單數量，不一樣再改
     setStatusModal({ order: o, nextStatus: STATES[idx + 1], label: NEXT_ACTION[o.status] })
   }
   // ── 出貨安排（確認訂單、🚚 定出貨日共用）：付款日 → 交期、併櫃、出貨日 ──
@@ -1610,8 +1617,9 @@ export default function OrdersPage({ user }) {
               const batch = group.td ? (batches[gKey] || allOrders) : allOrders // 出貨日還沒定的不是同一批
               const others = batch.filter(o => o.status !== activeTab)
               const otherBy = others.reduce((m, o) => ({ ...m, [o.status]: (m[o.status] || 0) + 1 }), {})
-              const bPkg = batch.reduce((s, o) => s + getPkgCount(o), 0)
-              const bBox = batch.reduce((s, o) => s + getBoxCount(o), 0)
+              const bAct = batch.map(actualOf)
+              const bPkg = bAct.reduce((s, o) => s + getPkgCount(o), 0)
+              const bBox = bAct.reduce((s, o) => s + getBoxCount(o), 0)
               const bm = batch.map(mergeOf).find(x => x.on && x.date)
               const ba = bm ? '' : (batch.map(o => toIso(o.cs?.arrive || '')).find(Boolean) || '') // 到貨日
               return (
@@ -1623,7 +1631,7 @@ export default function OrdersPage({ user }) {
                     <span style={{ fontSize: 12, fontWeight: 800, color: '#fff', background: 'rgba(255,255,255,.22)', borderRadius: 10, padding: '1px 8px' }}>{group.td ? `${mdw(group.td)} 出貨` : '出貨日未定'}</span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="op-batch-total" style={{ fontSize: 13, color: 'rgba(255,255,255,.92)', fontWeight: 700 }}>共{batch.length}筆・{batch.some(isApprox) ? '約' : ''}{bPkg}包{bBox > 0 ? `・${batch.some(isApprox) ? '約' : ''}${bBox}箱` : ''}</span>
+                    <span className="op-batch-total" style={{ fontSize: 13, color: 'rgba(255,255,255,.92)', fontWeight: 700 }}>共{batch.length}筆・{bAct.some(isApprox) ? '約' : ''}{bPkg}包{bBox > 0 ? `・${bAct.some(isApprox) ? '約' : ''}${bBox}箱` : ''}</span>
                   </div>
                 </div>
                 {(others.length > 0 || bm || ba) && (
@@ -1656,8 +1664,8 @@ export default function OrdersPage({ user }) {
                       </div>
 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         {(() => {
-                          const subPkg = list.reduce((s,o) => s + getPkgCount(o), 0)
-                          const subBox2 = list.reduce((s,o) => s + getBoxCount(o), 0)
+                          const subPkg = list.map(actualOf).reduce((s,o) => s + getPkgCount(o), 0)
+                          const subBox2 = list.map(actualOf).reduce((s,o) => s + getBoxCount(o), 0)
                           return <span style={{ fontSize: 12, fontWeight: 700, color: th.accent }}>{subPkg}包{subBox2 > 0 ? `・${subBox2}箱` : ''}</span>
                         })()}
                         <span style={{ fontSize: 12, background: '#f1f5f9', color: '#64748b', padding: '2px 8px', borderRadius: 10, fontWeight: 700 }}>{list[0]?.logistics || '物流未定'}</span>
@@ -1699,9 +1707,19 @@ export default function OrdersPage({ user }) {
                           </div>
                         </div>
                         <div style={{ textAlign: 'right' }}>
+                          {prepQtyOf(o) == null ? <>
                           <div style={{ fontSize: 26, fontWeight: 900, color: '#1e293b' }}>{isApprox(o) && <span className="op-approx" title="數量是大概的，量定了記得改" style={{ fontSize: 15, color: '#b45309', fontWeight: 900 }}>約 </span>}{o.quantity} <span style={{ fontSize: 14, color: '#94a3b8' }}>袋</span></div>
                           {getBoxCount(o) > 0 && <div style={{ fontSize: 12, color: '#059669', fontWeight: 700 }}>📦 {isApprox(o) ? '約 ' : ''}{getBoxCount(o)} 箱</div>}
                           {o.box_count > 0 && o.box_qty_each > 0 && <div style={{ fontSize: 11, color: '#64748b' }}>{o.box_count}箱 × {o.box_qty_each}袋/箱</div>}
+                          </> : (() => { // 完成備貨填了實際數量：原本的劃掉，大字是實際數量
+                            const a = actualOf(o), changed = a.quantity !== Number(o.quantity)
+                            return <>
+                              {(changed || isApprox(o)) && <div className="op-qty-old" title="訂單原本的數量" style={{ fontSize: 14, fontWeight: 700, color: '#94a3b8', textDecoration: 'line-through' }}>{isApprox(o) ? '約 ' : ''}{o.quantity} 袋</div>}
+                              <div className="op-qty-actual" style={{ fontSize: 26, fontWeight: 900, color: '#1e293b' }}>{a.quantity} <span style={{ fontSize: 14, color: '#94a3b8' }}>袋</span></div>
+                              {getBoxCount(a) > 0 && <div style={{ fontSize: 12, color: '#059669', fontWeight: 700 }}>📦 {getBoxCount(a)} 箱</div>}
+                              <div style={{ fontSize: 11, fontWeight: 800, color: '#047857' }}>✔ 實際備貨數量</div>
+                            </>
+                          })()}
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
@@ -1730,10 +1748,6 @@ export default function OrdersPage({ user }) {
                           </span>
                         )}
                         {o.notes && <span style={{ fontSize: 12, background: '#f8fafc', color: '#475569', padding: '2px 8px', borderRadius: 6 }}>📝 {o.notes}</span>}
-                        {o.cs?.prepQty != null && (() => { // 完成備貨填的實際數量（跟訂單不一樣才有）
-                          const d = Number(o.cs.prepQty) - (Number(o.quantity) || 0)
-                          return <span className="op-prep-chip" style={{ fontSize: 12, background: '#fffbeb', color: '#92400e', border: '1px solid #fde68a', padding: '1px 8px', borderRadius: 6, fontWeight: 800 }}>📦 實際備貨 {o.cs.prepQty} 袋（比訂單{d < 0 ? '少' : '多'} {Math.abs(d)} 袋）</span>
-                        })()}
                         {o.cs?.prepNote && <span className="op-prep-note" style={{ fontSize: 12, background: '#f0fdf4', color: '#166534', padding: '2px 8px', borderRadius: 6 }}>📦 備貨備註：{o.cs.prepNote}</span>}
                       </div>
                       {showChecklist && (
@@ -1926,6 +1940,7 @@ export default function OrdersPage({ user }) {
               return (
                 <div style={{ marginBottom: 16 }}>
                   <div style={{ fontSize: 13, color: '#94a3b8', fontWeight: 700, marginBottom: 6 }}>實際備貨數量（袋）</div>
+                  {isApprox(statusModal.order) && <div className="op-prep-approx" style={{ fontSize: 13, color: '#b45309', fontWeight: 700, marginBottom: 6 }}>訂單是「約 {want} 袋」，請改成實際包好的數量</div>}
                   <input type="number" inputMode="numeric" min="0" value={prepQty} onChange={e => { setPrepQty(e.target.value); setStatusErr('') }} aria-label="實際備貨數量（袋）"
                     placeholder={`沒填＝跟訂單一樣 ${want} 袋`}
                     style={{ width: '100%', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px', fontFamily: 'inherit', fontSize: 15 }} />
@@ -1964,7 +1979,7 @@ export default function OrdersPage({ user }) {
                   const q = prepQty === '' ? null : Number(prepQty)
                   if (q != null && (!Number.isFinite(q) || q < 0)) { setStatusErr('實際數量請填 0 以上的數字（跟訂單一樣就空著）'); return }
                   const cs = { ...(o.cs || {}), preparedAt: statusDate, preparedBy: me }
-                  if (q != null && q !== Number(o.quantity)) cs.prepQty = q; else delete cs.prepQty
+                  if (q != null && (q !== Number(o.quantity) || isApprox(o))) cs.prepQty = q; else delete cs.prepQty // 原本是「約」的：填一樣也記（數量確定了）
                   if (prepNote.trim()) cs.prepNote = prepNote.trim(); else delete cs.prepNote
                   updateData.cs = cs
                 }
