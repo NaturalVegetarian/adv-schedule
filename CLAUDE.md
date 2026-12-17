@@ -72,7 +72,7 @@
 常用欄位：`id`、`status`、`customer_name`、`item_name`、`quantity`（袋數）、`weight_per_bag`、`unit`、`box_type`、`items_per_box`、`box_count`、`target_date`（出貨日）、`scheduled_date`（排程生產日）、`notes`、`created_by`、`pack`（jsonb 包材）、`cs`（jsonb 流程／客服資料）。
 （另有 camelCase 的 generated 欄位如 `customerName`、`targetDate`，程式兩種都會讀。）
 
-**`status` 流程**：`preorder` 預排客訂（客戶服務科）→ `pending` 等待排程（生產排程科）→ `packaging` 包材準備（原物料倉庫管理科）→ `scheduled` 完成備貨（包裝科）→ `prepared` 確認出貨（出貨交運科）→ `shipped` 完成出貨。`cancelled`＝未成交（不刪除，可恢復）。
+**`status` 流程**：`preorder` 預排客訂（客戶服務科）→ `pending` 等待排程（生產排程科）→ `packaging` 包材準備（原物料倉庫管理科）→ `scheduled` 完成備貨（包裝科）→ `invoicing` 打單出貨（銷貨科，2026-12-17 新增：照實際備貨數量通知客人、打銷貨單；「🚚 等你定出貨日」也在這一頁上方）→ `prepared` 確認出貨（出貨交運科）→ `shipped` 完成出貨。`cancelled`＝未成交（不刪除，可恢復）。
 
 **`cs`（jsonb）**：不是資料庫欄位的東西都放這裡。完整說明見 HANDOFF 第 4 節，常用的：
 `payDate` 付款日、`leadDays`、`due` 交期、`terms` 結帳方式（`prepay`／`fixed`）、`merge` 併櫃、`arrive` 到貨日、`prodFrom`／`prodTo` 客戶指定生產區間、`prodHint` 大概什麼時候做、`qtyApprox` 數量是大概的、`barrels` 桶數、`owner`、`logs` 追蹤紀錄、`next` 下次追蹤日、`confirmedAt/By`、`lostAt/By/Reason`、`receivedAt`、`prodCalAt/Date`。

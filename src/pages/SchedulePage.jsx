@@ -50,7 +50,7 @@ const barStyle = (ratio, color) => {
   return { backgroundImage: `linear-gradient(90deg, ${color} ${p}%, transparent ${p}%)`, backgroundSize: '100% 74%', backgroundPosition: '0 50%', backgroundRepeat: 'no-repeat' }
 }
 // 客訂管理的關卡名稱（顯示用）
-const ORDER_STAGE = { pending: '等待排程', packaging: '包材準備', scheduled: '完成備貨', prepared: '確認出貨' }
+const ORDER_STAGE = { pending: '等待排程', packaging: '包材準備', scheduled: '完成備貨', invoicing: '打單出貨', prepared: '確認出貨' }
 const OEM_STAGE = { preorder: '預排（客戶還沒確認）', ...ORDER_STAGE }
 
 let _uid = 0
@@ -237,7 +237,7 @@ export default function SchedulePage() {
   useEffect(() => { loadPage('orders').then(({ data }) => setItemSpecs(data?.data?.itemSpecs || {})) }, [])
   useEffect(() => {
     const fetchOrders = async () => {
-      const { data } = await supabase.from('adv_orders').select('*').in('status', ['preorder','pending','packaging','scheduled','prepared'])
+      const { data } = await supabase.from('adv_orders').select('*').in('status', ['preorder','pending','packaging','scheduled','invoicing','prepared'])
       if (data) { setOrders(data.filter(o => o.status !== 'preorder')); setPreOrders(data.filter(o => o.status === 'preorder')) }
     }
     fetchOrders()
@@ -403,7 +403,7 @@ export default function SchedulePage() {
         const name = o.item_name || o.itemName || ''
         const f = L.all.find(x => name.includes(x)) || ''
         // packed：已到「確認出貨」關卡＝包裝科已完成備貨，貨已經包好，不用再預扣庫存
-        return { o, td, name, f, cv: convOf(o, f), warn: soonIds.has(o.id), row: used[o.id] || null, packed: o.status === 'prepared', nc: ncByOrder[o.id] || null }
+        return { o, td, name, f, cv: convOf(o, f), warn: soonIds.has(o.id), row: used[o.id] || null, packed: ['invoicing', 'prepared'].includes(o.status), nc: ncByOrder[o.id] || null }
       })
   }, [orders, anomaly, schData, today, L, convOf, itemSpecs, ncByOrder])
   // 🏭 代工：在「客訂管理」按「排入行程」排生產日（會帶入客戶指定的區間）。
@@ -427,7 +427,7 @@ export default function SchedulePage() {
   // 非常規包裝可以選的客訂：上面的待出貨客訂＋出貨日還沒定的（排好生產後客服才定出貨日）
   const alsoList = useMemo(() => [
     ...orderList,
-    ...orders.filter(o => !shipDateOf(o) && !isOemOrder(o, itemSpecs) && o.status !== 'prepared').map(o => {
+    ...orders.filter(o => !shipDateOf(o) && !isOemOrder(o, itemSpecs) && !['invoicing', 'prepared'].includes(o.status)).map(o => {
       const name = o.item_name || o.itemName || ''
       const f = L.all.find(x => name.includes(x)) || ''
       return { o, td: '', name, f, cv: convOf(o, f), warn: false, row: null, packed: false, nc: ncByOrder[o.id] || null }

@@ -10,20 +10,21 @@ const DEFAULT_CONV = { baseG: 800, rules: [{ f: '', g: 800, p: 1 }, { f: '', g: 
 const fmtNum = n => (Math.round((Number(n) || 0) * 10) / 10).toLocaleString()
 
 // 訂單流程（資料庫狀態值不變，只改顯示名稱）：
-// 預排客訂(客戶服務科) → 等待排程(生產排程科) → 包材準備(原物料倉庫管理科) → 完成備貨(包裝科) → 確認出貨(出貨交運科) → 完成出貨
-const STATES = ['preorder', 'pending', 'packaging', 'scheduled', 'prepared', 'shipped']
+// 預排客訂(客戶服務科) → 等待排程(生產排程科) → 包材準備(原物料倉庫管理科) → 完成備貨(包裝科) → 打單出貨(銷貨科) → 確認出貨(出貨交運科) → 完成出貨
+const STATES = ['preorder', 'pending', 'packaging', 'scheduled', 'invoicing', 'prepared', 'shipped']
 const STAGE = {
   preorder:  { tab: '預排客訂', dept: '客戶服務科',       action: '確認訂單', note: '客戶已確認品項與數量，轉給生產排程科排程。出貨日還不知道可以先空著，排好生產後再到卡片按「🚚 定出貨日」。' },
   pending:   { tab: '等待排程', dept: '生產排程科',       action: '排入行程', dateLabel: '排程生產日' },
   packaging: { tab: '包材準備', dept: '原物料倉庫管理科', action: '包材備妥', note: '確認外箱、麥頭等包材已備妥，交給包裝科備貨。' },
-  scheduled: { tab: '完成備貨', dept: '包裝科',           action: '完成備貨', dateLabel: '完成備貨日期' },
+  scheduled: { tab: '完成備貨', dept: '包裝科',           action: '完成備貨', dateLabel: '完成備貨日期', note: '填實際包好的數量，按確認後轉給銷貨科打單、通知客人。' },
+  invoicing: { tab: '打單出貨', dept: '銷貨科',           action: '打單完成', dateLabel: '打單日期', note: '照實際備貨數量通知客人、打銷貨單，交給出貨交運科出貨。' },
   prepared:  { tab: '確認出貨', dept: '出貨交運科',       action: '確認出貨', dateLabel: '確認出貨日期' },
   shipped:   { tab: '完成出貨', dept: '' },
 }
 // 異常狀態（生產部）：不是流程中的一關，而是系統自動整理「出貨有問題」的客訂，給生產部長做異常通知
 const ANOMALY = 'anomaly'
 const SOON_DAYS = 2 // 幾天內要出貨、卻還沒完成備貨，算「即將到期」
-const ACTIVE = ['pending', 'packaging', 'scheduled', 'prepared'] // 已確認、還沒出貨（生產部要處理的）
+const ACTIVE = ['pending', 'packaging', 'scheduled', 'invoicing', 'prepared'] // 已確認、還沒出貨（生產部要處理的）
 const LOST = 'cancelled' // 預排客訂沒成交
 const STATUS_LABEL = Object.fromEntries(STATES.map(s => [s, STAGE[s].tab]))
 const NEXT_ACTION = Object.fromEntries(STATES.filter(s => STAGE[s].action).map(s => [s, STAGE[s].action]))
@@ -291,6 +292,7 @@ export default function OrdersPage({ user }) {
   const [statusDate, setStatusDate] = useState('')
   const [prepQty, setPrepQty] = useState('') // 完成備貨：實際數量（袋；空白＝跟訂單一樣）→ cs.prepQty
   const [prepNote, setPrepNote] = useState('') // 完成備貨：備註 → cs.prepNote
+  const [inv, setInv] = useState({ told: false, slip: false, no: '' }) // 打單出貨：已通知客人、已打銷貨單、銷貨單號
   const [statusBarrels, setStatusBarrels] = useState('') // 排入行程：幾桶（Google 日曆標題：代工「里仁剝皮*4」、自家「素花*4桶」）
   const [prodCfg, setProdCfg] = useState({ ppb: DEFAULT_PPB, conv: DEFAULT_CONV, flavors: [...DEFAULT_MAIN, ...DEFAULT_SUB] }) // 生產排程頁的每桶幾包、包數換算、口味清單
   const submitActionRef = useRef('normal')
@@ -888,6 +890,7 @@ export default function OrdersPage({ user }) {
       setStatusBarrels(String(barrelsOf(o) || ''))
     }
     else setStatusDate(formatDate(new Date()))
+    if (o.status === 'invoicing') setInv({ told: !!o.cs?.custToldAt, slip: !!o.cs?.invoicedAt, no: o.cs?.invoiceNo || '' })
     if (o.status === 'scheduled') { setPrepQty(String(o.cs?.prepQty ?? o.quantity ?? '')); setPrepNote(o.cs?.prepNote || '') } // 先帶訂單數量，不一樣再改
     setStatusModal({ order: o, nextStatus: STATES[idx + 1], label: NEXT_ACTION[o.status] })
   }
@@ -1022,6 +1025,7 @@ export default function OrdersPage({ user }) {
     pending:   { bg: '#fffbeb', header: '#f59e0b', accent: '#92400e', border: '#fde68a' },
     packaging: { bg: '#f5f3ff', header: '#8b5cf6', accent: '#5b21b6', border: '#ddd6fe' },
     scheduled: { bg: '#f0fdf4', header: '#10b981', accent: '#065f46', border: '#a7f3d0' },
+    invoicing: { bg: '#fff7ed', header: '#ea580c', accent: '#9a3412', border: '#fed7aa' },
     prepared:  { bg: '#eff6ff', header: '#3b82f6', accent: '#1e3a8a', border: '#bfdbfe' },
     shipped:   { bg: '#f8fafc', header: '#64748b', accent: '#1e293b', border: '#e2e8f0' },
     anomaly:   { bg: '#fff1f2', header: '#e11d48', accent: '#881337', border: '#fecdd3' },
@@ -1344,7 +1348,8 @@ export default function OrdersPage({ user }) {
     )
   }
 
-  // 等你定出貨日：已確認、生產排好了，客服定出貨日（不是預排客訂，所以自己一區）
+  const invTodo = orders.filter(o => o.status === 'invoicing').length + shipTodo.length // 打單出貨分頁上的數字
+  // 等你定出貨日：已確認、生產排好了，還沒定出貨日（放在打單出貨分頁上方，銷貨科通知客人時一起定）
   const renderShipTodo = () => shipTodo.length > 0 && (
     <div className="cs-ship-todo" style={{ background: '#fff', border: '1px solid #fed7aa', borderRadius: 16, padding: '10px 14px', marginBottom: 16 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 6, marginBottom: 2 }}>
@@ -1466,7 +1471,7 @@ export default function OrdersPage({ user }) {
         tag: o => { const d = daysBetween(todayStr, tdOf(o)); return d === 0 ? '今天要出貨' : `${d} 天後出貨` } },
       { key: 'prod', icon: '🟡', title: '生產區間快到了、還沒排', desc: `客戶指定的生產區間 ${SOON_DAYS} 天內開始（或已經過了），還在等待排程`, color: '#a16207', list: anomalies.prod.filter(match),
         tag: o => { const w = prodWinOf(o); return w.to < todayStr ? `已過區間 ${daysBetween(w.to, todayStr)} 天` : w.from <= todayStr ? `區間到 ${mdOf(w.to)}` : `${daysBetween(todayStr, w.from)} 天後開始` } },
-      { key: 'nodate', icon: '⚪', title: '出貨日還沒定', desc: '已排好生產，客服還沒定出貨日（按「🚚 定出貨日」）', color: '#64748b', list: anomalies.noDate.filter(match),
+      { key: 'nodate', icon: '⚪', title: '出貨日還沒定', desc: '已排好生產，還沒定出貨日（「打單出貨」分頁上方，按「🚚 定出貨日」）', color: '#64748b', list: anomalies.noDate.filter(match),
         tag: () => '出貨日待定' },
     ]
     if (anomalies.total === 0) return <div style={{ textAlign: 'center', padding: '60px 0', color: '#16a34a', fontWeight: 700, fontSize: 16 }}>✅ 目前沒有異常</div>
@@ -1543,7 +1548,7 @@ export default function OrdersPage({ user }) {
         .op-wrap { max-width: 1200px; margin: 0 auto; padding: 12px 16px; }
         .op-tabs { display: grid; grid-template-columns: repeat(4, 1fr); }
         .op-cards { column-gap: 16px; }
-        @media (min-width: 760px) { .op-tabs { grid-template-columns: repeat(7, 1fr); } }
+        @media (min-width: 760px) { .op-tabs { grid-template-columns: repeat(8, 1fr); } }
         @media (min-width: 900px) { .op-cards { columns: 2; } }
         .cs-tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
       `}</style>
@@ -1556,8 +1561,11 @@ export default function OrdersPage({ user }) {
                 {t === ANOMALY && anomalies.total > 0 && (
                   <span style={{ marginLeft: 4, background: activeTab === t ? '#fff' : '#e11d48', color: activeTab === t ? '#e11d48' : '#fff', borderRadius: 10, padding: '0 6px', fontSize: 11, fontWeight: 900 }}>{anomalies.total}</span>
                 )}
-                {t === 'preorder' && cst.attention + shipTodo.length > 0 && ( // 客服要處理的：追蹤逾期／今天要追／沒排追蹤日／出貨日快到＋排好生產等定出貨日
-                  <span title="客服要處理的：預排客訂追蹤＋等定出貨日" style={{ marginLeft: 4, background: activeTab === t ? '#fff' : '#ea580c', color: activeTab === t ? '#ea580c' : '#fff', borderRadius: 10, padding: '0 6px', fontSize: 11, fontWeight: 900 }}>{cst.attention + shipTodo.length}</span>
+                {t === 'preorder' && cst.attention > 0 && ( // 客服要處理的：追蹤逾期／今天要追／沒排追蹤日／出貨日快到
+                  <span title="客服要處理的：預排客訂追蹤" style={{ marginLeft: 4, background: activeTab === t ? '#fff' : '#ea580c', color: activeTab === t ? '#ea580c' : '#fff', borderRadius: 10, padding: '0 6px', fontSize: 11, fontWeight: 900 }}>{cst.attention}</span>
+                )}
+                {t === 'invoicing' && invTodo > 0 && ( // 銷貨科要處理的：完成備貨等打單＋排好生產等定出貨日
+                  <span className="op-inv-badge" title="銷貨科要處理的：等打單＋等定出貨日" style={{ marginLeft: 4, background: activeTab === t ? '#fff' : '#ea580c', color: activeTab === t ? '#ea580c' : '#fff', borderRadius: 10, padding: '0 6px', fontSize: 11, fontWeight: 900 }}>{invTodo}</span>
                 )}
               </div>
               {dept && <div style={{ fontSize: 11, fontWeight: 500, opacity: 0.85 }}>({dept})</div>}
@@ -1598,9 +1606,9 @@ export default function OrdersPage({ user }) {
           </div>
         )}
 
+        {activeTab === 'invoicing' && renderShipTodo()}
         {activeTab === 'preorder' && <>
           {renderCsToday()}
-          {renderShipTodo()}
           <div className="cs-pre-title" style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', margin: '0 4px 8px' }}>
             <strong style={{ fontSize: 16, color: '#164e63' }}>📞 預排客訂（{filteredOrders.length}）</strong>
             <span style={{ fontSize: 12, color: '#64748b' }}>客戶還沒確定的單：聯絡就記一筆追蹤，確定了按「確認訂單」</span>
@@ -1748,6 +1756,7 @@ export default function OrdersPage({ user }) {
                           </span>
                         )}
                         {o.notes && <span style={{ fontSize: 12, background: '#f8fafc', color: '#475569', padding: '2px 8px', borderRadius: 6 }}>📝 {o.notes}</span>}
+                        {o.cs?.invoicedAt && ['prepared', 'shipped'].includes(o.status) && <span className="op-inv-chip" style={{ fontSize: 12, background: '#fff7ed', color: '#9a3412', border: '1px solid #fed7aa', padding: '1px 8px', borderRadius: 6, fontWeight: 800 }}>🧾 銷貨單已打{o.cs.invoiceNo ? ` ${o.cs.invoiceNo}` : ''}・已通知客人（{mdOf(o.cs.invoicedAt)}{o.cs.invoicedBy ? ' ' + o.cs.invoicedBy : ''}）</span>}
                         {o.cs?.prepNote && <span className="op-prep-note" style={{ fontSize: 12, background: '#f0fdf4', color: '#166534', padding: '2px 8px', borderRadius: 6 }}>📦 備貨備註：{o.cs.prepNote}</span>}
                       </div>
                       {showChecklist && (
@@ -1934,6 +1943,25 @@ export default function OrdersPage({ user }) {
               {statusErr && <div style={{ color: '#dc2626', fontSize: 13, fontWeight: 700, marginTop: 6 }}>{statusErr}</div>}
             </div>
             )}
+            {statusModal.order.status === 'invoicing' && (() => { // 打單出貨：看實際備貨數量 → 通知客人、打銷貨單
+              const so = statusModal.order, a = actualOf(so)
+              const box = { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, marginBottom: 8, cursor: 'pointer', fontSize: 15, fontWeight: 800, color: '#1e293b' }
+              return (
+                <div style={{ marginBottom: 16 }}>
+                  <div className="op-inv-qty" style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 12, padding: '10px 12px', marginBottom: 12 }}>
+                    <div style={{ fontSize: 12, color: '#9a3412', fontWeight: 700 }}>包裝科實際備貨{so.cs?.preparedAt ? `（${mdOf(so.cs.preparedAt)}${so.cs.preparedBy ? ' ' + so.cs.preparedBy : ''}）` : ''}</div>
+                    <div style={{ fontSize: 20, fontWeight: 900, color: '#1e293b' }}>{isApprox(a) ? '約 ' : ''}{a.quantity} 袋{getBoxCount(a) > 0 ? `・${getBoxCount(a)} 箱` : ''}
+                      {a.quantity !== Number(so.quantity) && <span style={{ fontSize: 13, color: '#94a3b8', textDecoration: 'line-through', marginLeft: 8 }}>{isApprox(so) ? '約 ' : ''}{so.quantity} 袋</span>}</div>
+                    {so.cs?.prepNote && <div style={{ fontSize: 13, color: '#166534', marginTop: 2 }}>📦 {so.cs.prepNote}</div>}
+                  </div>
+                  <label style={box}><input type="checkbox" checked={inv.told} onChange={e => { setInv(v => ({ ...v, told: e.target.checked })); setStatusErr('') }} aria-label="已通知客人" style={{ width: 20, height: 20, accentColor: '#ea580c' }} />📞 已通知客人（數量、出貨日）</label>
+                  <label style={box}><input type="checkbox" checked={inv.slip} onChange={e => { setInv(v => ({ ...v, slip: e.target.checked })); setStatusErr('') }} aria-label="已打銷貨單" style={{ width: 20, height: 20, accentColor: '#ea580c' }} />🧾 已打銷貨單</label>
+                  <div style={{ fontSize: 13, color: '#94a3b8', fontWeight: 700, margin: '4px 0 6px' }}>銷貨單號（選填）</div>
+                  <input value={inv.no} onChange={e => setInv(v => ({ ...v, no: e.target.value }))} maxLength={40} aria-label="銷貨單號" placeholder="例：20261215-001"
+                    style={{ width: '100%', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px', fontFamily: 'inherit', fontSize: 15 }} />
+                </div>
+              )
+            })()}
             {statusModal.order.status === 'scheduled' && (() => { // 完成備貨：實際數量（沒填＝跟訂單一樣）、備註
               const want = Number(statusModal.order.quantity) || 0, got = prepQty === '' ? null : Number(prepQty)
               const diff = got == null || !Number.isFinite(got) ? 0 : got - want
@@ -1973,6 +2001,12 @@ export default function OrdersPage({ user }) {
                   updateData.scheduled_date = statusDate
                   const nb = Number(statusBarrels) || 0, cs = { ...(o.cs || {}) }
                   if (nb > 0) cs.barrels = nb; else delete cs.barrels
+                  updateData.cs = cs
+                }
+                if (o.status === 'invoicing') { // 打單出貨：兩個都要勾；記日期、誰、銷貨單號
+                  if (!inv.told || !inv.slip) { setStatusErr('請先通知客人、打好銷貨單，兩個都勾了再按'); return }
+                  const cs = { ...(o.cs || {}), custToldAt: statusDate, invoicedAt: statusDate, invoicedBy: me }
+                  if (inv.no.trim()) cs.invoiceNo = inv.no.trim(); else delete cs.invoiceNo
                   updateData.cs = cs
                 }
                 if (o.status === 'scheduled') { // 完成備貨：記日期、誰；實際數量跟訂單不一樣才記
