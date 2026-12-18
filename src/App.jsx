@@ -14,6 +14,35 @@ const TABS = [
   { id: 'pick',   label: '領料工具' },
 ]
 
+// ── 新版本提醒：每 5 分鐘（和切回這個分頁時）看網站上的程式檔名有沒有變，變了就在上方出黃條 ──
+// 不自動重新整理（避免弄掉正在打的字），按黃條的按鈕才重新整理
+const BUNDLE_RE = /\/assets\/index-[\w-]+\.js/
+function useNewVersion() {
+  const [hasNew, setHasNew] = useState(false)
+  useEffect(() => {
+    if (import.meta.env.DEV) { // 本機預覽：localStorage 設 fake-newver 才顯示（截圖用）
+      try { if (localStorage.getItem('fake-newver')) setHasNew(true) } catch { /* 無痕模式等 */ }
+      return
+    }
+    const mine = [...document.scripts].map(x => (x.src.match(BUNDLE_RE) || [])[0]).find(Boolean)
+    if (!mine) return
+    let stop = false
+    const check = async () => {
+      if (stop || document.hidden) return
+      try {
+        const html = await (await fetch(`/?v=${Date.now()}`, { cache: 'no-store' })).text()
+        const live = (html.match(BUNDLE_RE) || [])[0]
+        if (live && live !== mine) { setHasNew(true); stop = true }
+      } catch { /* 網路斷了就下次再看 */ }
+    }
+    const t = setInterval(check, 5 * 60 * 1000)
+    const onVis = () => { if (!document.hidden) check() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => { stop = true; clearInterval(t); document.removeEventListener('visibilitychange', onVis) }
+  }, [])
+  return hasNew
+}
+
 const PORTAL_URL = 'https://company-portal-dusky.vercel.app/'
 const PORTAL_ORIGIN = 'https://company-portal-dusky.vercel.app'
 
@@ -100,6 +129,7 @@ async function loginWithAccount(account, password) {
 export default function App() {
   const [auth, setAuth] = useState({ loading: true, me: null, error: '' })
   const [activeTab, setActiveTab] = useState('sales')
+  const hasNew = useNewVersion()
   const [acct, setAcct] = useState('')
   const [pw, setPw] = useState('')
   const [busy, setBusy] = useState(false)
@@ -168,6 +198,13 @@ export default function App() {
           <a href={PORTAL_URL} style={{ fontSize: 11, color: '#94a3b8', textDecoration: 'none', whiteSpace: 'nowrap' }}>返回入口</a>
         </div>
       </div>
+
+      {hasNew && (
+        <div className="app-newver" role="alert" style={{ background: '#fef3c7', borderBottom: '1px solid #f59e0b', padding: '8px 20px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, flexWrap: 'wrap', position: 'sticky', top: 46, zIndex: 49 }}>
+          <span style={{ color: '#78350f', fontSize: 14, fontWeight: 800 }}>🔄 系統更新了，請重新整理才會是新版本</span>
+          <button onClick={() => window.location.reload()} aria-label="重新整理" style={{ background: '#b45309', color: '#fff', border: 'none', borderRadius: 8, padding: '6px 14px', fontSize: 13, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}>重新整理</button>
+        </div>
+      )}
 
       {/* 頁簽 */}
       <div className="main-tabs">

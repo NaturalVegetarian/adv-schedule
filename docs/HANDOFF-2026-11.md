@@ -253,3 +253,8 @@ window.addEventListener('message', async e => {
 - `orderAnomalies` 多 `pack`（到了排程生產日還在包材準備）、`prep`（生產日當天過 `PREP_CUTOFF`＝15:30 或生產日已過，還在完成備貨；卡在包材準備的不重複算）。
 - `useDeadlineClock()`：每分鐘看一次，只有換日或過 15:30 才重算；客訂管理、生產排程頁都用。
 - 包材準備／完成備貨卡片有 `.op-deadline` ⏰ 期限（灰→當天橘→超過紅）。「前一天」照日曆算，週一生產的期限是週日。
+
+### 新版本提醒（2026-12-18）
+- 起因：同事的頁面一直開著沒重新整理，舊版本不知道有「打單出貨」，完成備貨後直接存成 `prepared`（剝皮辣椒 order_1796972369881 已手動改回 `invoicing`）。
+- `App.jsx` 的 `useNewVersion()`：每 5 分鐘、切回分頁時抓 `/` 比對 `assets/index-*.js` 檔名，不一樣就在頂部列下出黃條（`.app-newver`），按了才重新整理。本機預覽設 `localStorage.fake-newver` 才會出現。
+- 只有同事載入過這一版之後才有效。
