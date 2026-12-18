@@ -821,6 +821,12 @@ export default function OrdersPage({ user }) {
     if (q == null) return o
     return { ...o, quantity: q, box_count: 0, items_per_box: o.items_per_box || o.itemsPerBox || o.box_qty_each || 0, cs: { ...o.cs, qtyApprox: false } }
   }
+  // 一行字的數量：完成備貨填了實際數量 → 「1446 袋」＋劃掉原本的「約 1424 袋」
+  const qtyTxt = o => {
+    const a = actualOf(o)
+    if (a === o) return `${isApprox(o) ? '約 ' : ''}${o.quantity} 袋`
+    return <>{a.quantity} 袋 <span className="op-qty-old" title="訂單原本的數量" style={{ color: '#94a3b8', textDecoration: 'line-through' }}>{isApprox(o) ? '約 ' : ''}{o.quantity}</span></>
+  }
   // 計算單筆訂單的箱數
   const getBoxCount = o => {
     if (o.box_count > 0) return o.box_count  // 直接下箱數
@@ -984,15 +990,16 @@ export default function OrdersPage({ user }) {
     const arrive = m ? '' : (list.map(o => toIso(o.cs?.arrive || '')).find(Boolean) || '')
     const title = `${parentOf(o0)}出貨${m ? `${mdOf(m.date)}併` : arrive ? `${mdOf(arrive)}到貨` : ''}`
     const names = uniq(list.map(o => o.customer_name || o.customerName))
-    const bags = list.reduce((s, o) => s + (Number(o.quantity) || 0), 0)
-    const boxes = list.reduce((s, o) => s + getBoxCount(o), 0)
+    const act = list.map(actualOf) // 完成備貨填了實際數量就用實際的
+    const bags = act.reduce((s, o) => s + (Number(o.quantity) || 0), 0)
+    const boxes = act.reduce((s, o) => s + getBoxCount(o), 0)
     const lines = []
     if (m) lines.push(`併櫃：${mdw(m.date)}${m.time ? ` ${m.time}` : ''}`)
     if (m?.place) { lines.push(m.place); if (place?.detail) lines.push(place.detail) }
     if (arrive) lines.push(`到貨：${mdw(arrive)}`)
     if (lines.length) lines.push('')
     lines.push('出貨內容：')
-    list.forEach(o => { const b = getBoxCount(o); lines.push(`• ${o.item_name || o.itemName} ${o.quantity}袋${b ? `（${b}箱）` : ''}${names.length > 1 ? ` — ${o.customer_name || o.customerName}` : ''}`) })
+    act.forEach(o => { const b = getBoxCount(o); lines.push(`• ${o.item_name || o.itemName} ${o.quantity}袋${b ? `（${b}箱）` : ''}${names.length > 1 ? ` — ${o.customer_name || o.customerName}` : ''}`) })
     lines.push(`合計：${bags}袋${boxes ? `・${boxes}箱` : ''}`)
     lines.push('', `詳情依「生產排程整合系統」為主：${window.location.origin}`)
     const details = lines.join('\n')
@@ -1382,7 +1389,7 @@ export default function OrdersPage({ user }) {
       {shipTodo.map(o => (
         <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px dashed #fed7aa', flexWrap: 'wrap', fontSize: 13 }}>
           <span style={{ minWidth: 0 }}>
-            <b>{o.customer_name || o.customerName}</b>　{o.item_name || o.itemName} {o.quantity} 袋
+            <b>{o.customer_name || o.customerName}</b>　{o.item_name || o.itemName} {qtyTxt(o)}
             <span style={{ color: '#64748b' }}>　生產 {mdw(sdOf(o)) || '—'}{o.cs?.due ? `・交期 ${mdw(o.cs.due)}` : ''}</span>
           </span>
           <button onClick={() => openShip(o)} style={{ background: '#c2410c', color: '#fff', border: 'none', borderRadius: 8, padding: '4px 10px', fontSize: 12, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit', whiteSpace: 'nowrap' }}>🚚 定出貨日</button>
@@ -2085,7 +2092,7 @@ export default function OrdersPage({ user }) {
           <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 120, padding: 16 }}>
             <div role="dialog" aria-label="定出貨日" style={{ background: '#fff', width: '100%', maxWidth: 400, borderRadius: 24, padding: 24, maxHeight: '92vh', overflowY: 'auto' }}>
               <h2 style={{ fontSize: 16, fontWeight: 900, marginBottom: 6 }}>🚚 定出貨日</h2>
-              <div style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>{nm} ・ {o.item_name || o.itemName} {o.quantity} 袋</div>
+              <div style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>{nm} ・ {o.item_name || o.itemName} {qtyTxt(o)}</div>
               <div style={{ fontSize: 14, background: '#f0fdf4', color: '#065f46', borderRadius: 12, padding: '8px 12px', marginBottom: 12, lineHeight: 1.6 }}>
                 目前在「{STATUS_LABEL[o.status]}」・排程生產日 <b>{sd ? mdw(sd) : '還沒排'}</b>
               </div>
