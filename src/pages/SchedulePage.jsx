@@ -3,7 +3,7 @@ import { supabase } from '../lib/supabase'
 import { fmtDT, loadPage, loadLogs, savePageData, addLog, AdjustLog } from '../lib/pageSave'
 import { DEFAULT_PPB, DEFAULT_MAX_CAP, isoOf, parseIso, addDays, wdOf, mdOf, todayIso, toIso, WD } from '../lib/flavors'
 import { flavorGroups } from './SalesPage' // 品項與分類跟著銷售計畫
-import { orderAnomalies, useDeadlineClock, PREP_CUTOFF, shipDateOf, isOemOrder, prodWinOf, prodHintOf, isApprox } from './OrdersPage'
+import { orderAnomalies, useDeadlineClock, PREP_CUTOFF, shipDateOf, isOemOrder, prodWinOf, prodHintOf, isApprox, arriveOf, ARR_WARN_DAYS } from './OrdersPage'
 
 // ③ 生產排程（生產排程科）＝ Excel「3.生產排程表」＋「庫存量預估表」
 // 每日庫存 ＝ 前一天庫存 − 每日預估銷售量（含節日加乘）− 當天已確定銷售量 ＋ 當天入庫量
@@ -412,9 +412,10 @@ export default function SchedulePage() {
   const oemList = useMemo(() => [...preOrders, ...orders]
     .filter(o => isOemOrder(o, itemSpecs))
     .map(o => {
-      const sd = toIso(o.scheduled_date || o.scheduledDate), w = prodWinOf(o)
-      const flag = !sd && w ? (w.to < today ? 'late' : w.from <= addDays(today, 2) ? 'soon' : '') : ''
-      return { o, sd, w, flag, off: !!(sd && w && (sd < w.from || sd > w.to)), key: sd || w?.from || '9999' }
+      const sd = toIso(o.scheduled_date || o.scheduledDate), w = prodWinOf(o), ar = arriveOf(o)
+      // 沒有客戶指定區間就看到貨日：ARR_WARN_DAYS 天內要到還沒排 → ⏰，到貨日當天或已過 → ⚠
+      const flag = sd ? '' : w ? (w.to < today ? 'late' : w.from <= addDays(today, 2) ? 'soon' : '') : ar ? (ar <= today ? 'late' : ar <= addDays(today, ARR_WARN_DAYS) ? 'soon' : '') : ''
+      return { o, sd, w, ar, flag, off: !!(sd && w && (sd < w.from || sd > w.to)), arLate: !!(sd && ar && sd >= ar), key: sd || w?.from || ar || '9999' }
     })
     .filter(x => !x.sd || x.sd >= today)
     .sort((a, b) => a.key.localeCompare(b.key)), [preOrders, orders, itemSpecs, today])
@@ -848,7 +849,7 @@ export default function SchedulePage() {
             anomaly.late.length > 0 && `逾期未出貨 ${anomaly.late.length}`,
             anomaly.soon.length > 0 && `即將到期還沒備貨 ${anomaly.soon.length}`,
             anomaly.noDate.length > 0 && `已排生產、出貨日還沒定 ${anomaly.noDate.length}`,
-            anomaly.prod.length > 0 && `生產區間快到還沒排 ${anomaly.prod.length}`,
+            anomaly.prod.length > 0 && `生產快到了還沒排 ${anomaly.prod.length}`,
             anomaly.pack.length > 0 && `包材沒在前一天備妥 ${anomaly.pack.length}`,
             anomaly.prep.length > 0 && `完成備貨超過 ${PREP_CUTOFF} ${anomaly.prep.length}`,
           ].filter(Boolean).join('、')}），請到「客訂管理 → 異常狀態（生產部）」查看處理。
@@ -995,14 +996,15 @@ export default function SchedulePage() {
                       <div key={x.o.id} className={`ps-oem-row${x.flag ? ` ${x.flag}` : ''}${x.sd ? ' done' : ''}`}>
                         <span className="d">
                           {x.sd ? `${mdOf(x.sd)}（${wdOf(x.sd).slice(1)}）生產`
-                            : x.w ? `區間 ${mdOf(x.w.from)}${x.w.to !== x.w.from ? `～${mdOf(x.w.to)}` : ''}` : prodHintOf(x.o) ? `大概 ${prodHintOf(x.o)}` : '日期未定'}
+                            : x.w ? `區間 ${mdOf(x.w.from)}${x.w.to !== x.w.from ? `～${mdOf(x.w.to)}` : ''}` : x.ar ? `${mdOf(x.ar)}（${wdOf(x.ar).slice(1)}）到貨` : prodHintOf(x.o) ? `大概 ${prodHintOf(x.o)}` : '日期未定'}
                         </span>
                         <span className="c">{x.o.customer_name || x.o.customerName || ''}</span>
                         <span className="i">{x.o.item_name || x.o.itemName || ''}</span>
                         <span className="q">{isApprox(x.o) ? '約 ' : ''}{fmtN(x.o.quantity)} 袋</span>
                         <span className="s">{OEM_STAGE[x.o.status] || ''}</span>
-                        {x.flag === 'late' && <em className="bad">⚠ 已過區間還沒排</em>}
-                        {x.flag === 'soon' && <em className="warn">⏰ 區間快到了，還沒排</em>}
+                        {x.flag === 'late' && <em className="bad">{x.w ? '⚠ 已過區間還沒排' : '⚠ 到貨日到了還沒排'}</em>}
+                        {x.flag === 'soon' && <em className="warn">{x.w ? '⏰ 區間快到了，還沒排' : `⏰ ${ARR_WARN_DAYS} 天內要到貨，還沒排`}</em>}
+                        {x.arLate && <em className="bad">⚠ 生產日在到貨日之後（{mdOf(x.ar)} 到）</em>}
                         {x.off && <em className="bad">⚠ 不在客戶區間（{mdOf(x.w.from)}～{mdOf(x.w.to)}）</em>}
                         {x.sd && x.w && !x.off && <em className="ok">在客戶區間內</em>}
                       </div>

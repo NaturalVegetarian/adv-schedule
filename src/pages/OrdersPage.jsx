@@ -99,6 +99,9 @@ export const prodWinOf = o => { const f = toIso(o?.cs?.prodFrom || ''), t = toIs
 export const prodHintOf = o => String(o?.cs?.prodHint || '').trim()
 // 數量是大概的（客戶還沒定量，例如里仁「約 1440 袋」）：cs.qtyApprox
 export const isApprox = o => !!o?.cs?.qtyApprox
+// 到貨日（客戶要哪天到）：cs.arrive。沒有生產區間時，排程科看到貨日排；到貨日 ARR_WARN_DAYS 天內還沒排生產就提醒
+export const arriveOf = o => toIso(o?.cs?.arrive || '')
+export const ARR_WARN_DAYS = 14
 
 // 同一個客戶（"-" 前面的母客戶）同一天出貨＝同一批；不管單子走到哪一關都一起算
 const parentOf = o => { const n = o.customer_name || o.customerName || '未知客戶'; return n.includes('-') ? n.split('-')[0] : n }
@@ -243,7 +246,7 @@ const pct = (a, b) => (b > 0 ? `${Math.round((a / b) * 100)}%` : '—')
 //   逾期未出貨＝出貨日已過、還沒完成出貨
 //   即將到期＝SOON_DAYS 天內要出貨，但還在等待排程／包材準備／完成備貨（還沒備好貨）
 //   出貨日還沒定＝已排入生產（過了等待排程）還沒有出貨日；等待排程還沒定出貨日是正常的（排好生產客服再定）
-//   生產區間快到了＝客戶指定的生產區間 SOON_DAYS 天內開始（或已經過了），還在等待排程、沒有排程生產日
+//   生產快到了還沒排＝客戶指定的生產區間 SOON_DAYS 天內開始（或已經過了）；沒有區間就看到貨日 ARR_WARN_DAYS 天內（或已過）；還在等待排程、沒有排程生產日
 //   包材沒在前一天好＝到了排程生產日（或已過），還在包材準備
 //   完成備貨超過 15:30＝生產日當天過了 PREP_CUTOFF（或生產日已過），還在完成備貨（卡在包材準備的算上一項，不重複）
 export function orderAnomalies(orders, today = todayIso(), afterCut = hmNow() >= PREP_CUTOFF) {
@@ -254,8 +257,8 @@ export function orderAnomalies(orders, today = todayIso(), afterCut = hmNow() >=
     const sd = sdOfOrder(o)
     if (sd && o.status === 'packaging' && sd <= today) res.pack.push(o)
     if (sd && o.status === 'scheduled' && (sd < today || (sd === today && afterCut))) res.prep.push(o)
-    const w = prodWinOf(o)
-    if (w && o.status === 'pending' && !toIso(o.scheduled_date || o.scheduledDate) && w.from <= soon) res.prod.push(o)
+    const w = prodWinOf(o), ar = arriveOf(o)
+    if (o.status === 'pending' && !toIso(o.scheduled_date || o.scheduledDate) && (w ? w.from <= soon : ar && ar <= addDays(today, ARR_WARN_DAYS))) res.prod.push(o)
     const td = shipDateOf(o)
     if (!td) { if (o.status !== 'pending') res.noDate.push(o) } // 等待排程還沒定出貨日是正常的（排程後客服再定）
     else if (td < today) res.late.push(o)
@@ -263,7 +266,8 @@ export function orderAnomalies(orders, today = todayIso(), afterCut = hmNow() >=
   })
   const byDate = (a, b) => shipDateOf(a).localeCompare(shipDateOf(b))
   res.late.sort(byDate); res.soon.sort(byDate)
-  res.prod.sort((a, b) => prodWinOf(a).from.localeCompare(prodWinOf(b).from))
+  const prodKey = o => prodWinOf(o)?.from || arriveOf(o)
+  res.prod.sort((a, b) => prodKey(a).localeCompare(prodKey(b)))
   const bySd = (a, b) => sdOfOrder(a).localeCompare(sdOfOrder(b))
   res.pack.sort(bySd); res.prep.sort(bySd)
   res.total = new Set([...res.late, ...res.soon, ...res.noDate, ...res.prod, ...res.pack, ...res.prep].map(o => o.id)).size // 同一筆有兩種問題只算一筆
@@ -315,6 +319,7 @@ export default function OrdersPage({ user }) {
   const [statusDate, setStatusDate] = useState('')
   const [prepQty, setPrepQty] = useState('') // 完成備貨：實際數量（袋；空白＝跟訂單一樣）→ cs.prepQty
   const [prepNote, setPrepNote] = useState('') // 完成備貨：備註 → cs.prepNote
+  const [cfQty, setCfQty] = useState({ rows: {}, approx: false }) // 確認訂單：每批的量（有箱數填箱、沒有填袋）、還是不是大概的量
   const [inv, setInv] = useState({ told: false, slip: false, no: '' }) // 打單出貨：已通知客人、已打銷貨單、銷貨單號
   const [statusBarrels, setStatusBarrels] = useState('') // 排入行程：幾桶（Google 日曆標題：代工「里仁剝皮*4」、自家「素花*4桶」）
   const [prodCfg, setProdCfg] = useState({ ppb: DEFAULT_PPB, conv: DEFAULT_CONV, flavors: [...DEFAULT_MAIN, ...DEFAULT_SUB] }) // 生產排程頁的每桶幾包、包數換算、口味清單
@@ -942,9 +947,11 @@ export default function OrdersPage({ user }) {
       setShipSt(shipStOf(o))
       const w = prodWinOf(o)
       setConfWin({ from: w?.from || '', to: w?.to || '', open: !grp && !!(w || prodHintOf(o) || isOemOrder(o, itemSpecs)) })
+      const gl = grp && grp.length > 1 ? grp : [o]
+      setCfQty({ rows: Object.fromEntries(gl.map(x => [x.id, String(Number(x.box_count) > 0 ? x.box_count : x.quantity || '')])), approx: gl.some(isApprox) })
     }
     else if (o.status === 'pending') { // 排入行程：已經填過排程生產日就帶入；有客戶指定區間就先帶區間第一天；桶數自動算（可以改）
-      setStatusDate(toIso(o.scheduled_date || o.scheduledDate) || prodWinOf(o)?.from || formatDate(new Date()))
+      setStatusDate(toIso(o.scheduled_date || o.scheduledDate) || prodWinOf(o)?.from || '') // 沒有區間就空著，自己選（不要一按就排成今天）
       setStatusBarrels(String(barrelsOf(o) || ''))
     }
     else setStatusDate(formatDate(new Date()))
@@ -1283,11 +1290,39 @@ export default function OrdersPage({ user }) {
     )
   }
 
+  // 確認訂單：每批的量可以改、可以取消「約」（客戶給確定的量時）。有箱數的單填箱數（每箱袋數不變），沒有就填袋數
+  const perBoxOf = x => (Number(x.box_count) > 0 ? Math.round(Number(x.quantity) / Number(x.box_count)) || 0 : 0)
+  const cfQtyOf = x => { const n = Number(cfQty.rows[x.id]), pb = perBoxOf(x); return Number.isFinite(n) && n > 0 ? (pb ? { quantity: n * pb, box_count: n } : { quantity: n, box_count: 0 }) : null }
+  const renderCfQty = list => (
+    <div className="op-cf-qty" style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 12, padding: '8px 12px', marginBottom: 12, fontSize: 13, color: '#166534', lineHeight: 1.7 }}>
+      {list.map((x, i) => {
+        const ar = arriveOf(x), pb = perBoxOf(x), q = cfQtyOf(x)
+        return (
+          <div key={x.id} style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '2px 0' }}>
+            <span style={{ fontWeight: 800, minWidth: list.length > 1 ? 128 : 0 }}>{list.length > 1 ? `第 ${i + 1} 批 ` : ''}{ar ? `${mdw(ar)} 到` : list.length > 1 ? '到貨日未定' : '數量'}</span>
+            <input type="number" inputMode="numeric" min="1" value={cfQty.rows[x.id] ?? ''} onFocus={e => e.target.select()}
+              onChange={e => { const v = e.target.value; setStatusErr(''); setCfQty(c => ({ ...c, rows: { ...c.rows, [x.id]: v } })) }}
+              aria-label={`${list.length > 1 ? `第 ${i + 1} 批` : ''}${pb ? '箱數' : '袋數'}`}
+              style={{ width: 64, background: '#fff', border: '1px solid #bbf7d0', borderRadius: 8, padding: '4px 6px', fontFamily: 'inherit', fontSize: 15, textAlign: 'right' }} />
+            <span style={{ whiteSpace: 'nowrap' }}>{pb ? `箱＝${q ? q.quantity : '?'} 袋` : '袋'}</span>
+          </div>
+        )
+      })}
+      <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, fontWeight: 800, color: cfQty.approx ? '#b45309' : '#166534', cursor: 'pointer' }}>
+        <input type="checkbox" checked={cfQty.approx} onChange={e => setCfQty(c => ({ ...c, approx: e.target.checked }))} aria-label="數量還是大概的" style={{ width: 18, height: 18, accentColor: '#b45309' }} />
+        約（數量還是大概的）
+      </label>
+      <div style={{ color: '#64748b', fontSize: 12 }}>{(() => { const pb = perBoxOf(list[0]); return pb && list.every(x => perBoxOf(x) === pb) ? `每箱 ${pb} 袋。` : '' })()}{cfQty.approx ? '客戶給了確定的量：改好數字，把「約」取消。' : '數量已確定。'}{list.length > 1 ? '每批的出貨日不一樣：排好生產後，到卡片上按「🚚 定出貨日」。' : ''}</div>
+    </div>
+  )
+
   const renderDueInfo = (o, prod) => {
-    const td = shipDateOf(o), due = o.cs?.due || '', w = prodWinOf(o)
+    const td = shipDateOf(o), due = o.cs?.due || '', w = prodWinOf(o), ar = arriveOf(o)
     const limit = [td, due].filter(Boolean).sort()[0] || ''
     return (
       <div className="op-due-info" style={{ fontSize: 13, background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 12, padding: '8px 12px', marginBottom: 12, lineHeight: 1.7, color: '#92400e' }}>
+        {ar && <div className="op-due-arrive">📦 到貨日：<b>{mdw(ar)}</b>（生產日要排在這之前）</div>}
+        {ar && prod && prod >= ar && <div style={{ color: '#dc2626', fontWeight: 800 }}>⚠ 生產日在到貨日當天或之後，來不及</div>}
         <div>出貨日：<b>{td ? mdw(td) : '還沒定（排好生產後客服再定）'}</b></div>
         {due && <div>⏰ 交期：<b>{mdw(due)}</b>（{mdOf(o.cs.payDate)} 付款後 {o.cs.leadDays || LEAD_DAYS} 個工作天）</div>}
         {!o.cs?.payDate && termsOfOrder(o) === 'prepay' && <div style={{ color: '#dc2626', fontWeight: 800 }}>⚠ 這張單要先付款，付款日還沒填（收到款再排生產）</div>}
@@ -1523,6 +1558,10 @@ export default function OrdersPage({ user }) {
 
   // ── 預排客訂：照到貨日排；同一個品項好幾批合成一張「分批卡」（一個追蹤、一次確認） ──
   const clusterOf = list => {
+    if (activeTab === 'pending') { // 等待排程：照生產區間、到貨日排，最急的在上面
+      const k = o => prodWinOf(o)?.from || arrKey(o)
+      return [...list].sort((a, b) => k(a).localeCompare(k(b)) || String(a.created_at || '').localeCompare(String(b.created_at || ''))).map(o => ({ o }))
+    }
     if (activeTab !== 'preorder') return list.map(o => ({ o }))
     const m = new Map()
     ;[...list].sort((a, b) => arrKey(a).localeCompare(arrKey(b)) || String(a.created_at || '').localeCompare(String(b.created_at || '')))
@@ -1588,8 +1627,10 @@ export default function OrdersPage({ user }) {
         tag: o => { const sd = sdOfOrder(o); return sd === todayStr ? '今天就要生產' : `生產日已過 ${daysBetween(sd, todayStr)} 天` } },
       { key: 'prep', icon: '🟤', title: `完成備貨超過 ${PREP_CUTOFF}`, desc: `生產日當天 ${PREP_CUTOFF} 前要按「完成備貨」`, color: '#b45309', list: anomalies.prep.filter(match),
         tag: o => { const sd = sdOfOrder(o); return sd === todayStr ? `已過 ${PREP_CUTOFF}` : `生產日已過 ${daysBetween(sd, todayStr)} 天` } },
-      { key: 'prod', icon: '🟡', title: '生產區間快到了、還沒排', desc: `客戶指定的生產區間 ${SOON_DAYS} 天內開始（或已經過了），還在等待排程`, color: '#a16207', list: anomalies.prod.filter(match),
-        tag: o => { const w = prodWinOf(o); return w.to < todayStr ? `已過區間 ${daysBetween(w.to, todayStr)} 天` : w.from <= todayStr ? `區間到 ${mdOf(w.to)}` : `${daysBetween(todayStr, w.from)} 天後開始` } },
+      { key: 'prod', icon: '🟡', title: '生產快到了、還沒排', desc: `客戶指定的生產區間 ${SOON_DAYS} 天內開始，或 ${ARR_WARN_DAYS} 天內要到貨（或已經過了），還在等待排程`, color: '#a16207', list: anomalies.prod.filter(match),
+        tag: o => { const w = prodWinOf(o), ar = arriveOf(o)
+          if (!w) return ar <= todayStr ? `已過到貨日 ${daysBetween(ar, todayStr)} 天` : `${mdw(ar)} 到貨（${daysBetween(todayStr, ar)} 天後）`
+          return w.to < todayStr ? `已過區間 ${daysBetween(w.to, todayStr)} 天` : w.from <= todayStr ? `區間到 ${mdOf(w.to)}` : `${daysBetween(todayStr, w.from)} 天後開始` } },
       { key: 'nodate', icon: '⚪', title: '出貨日還沒定', desc: '已排好生產，還沒定出貨日（「打單出貨」分頁上方，按「🚚 定出貨日」）', color: '#64748b', list: anomalies.noDate.filter(match),
         tag: () => '出貨日待定' },
     ]
@@ -2042,7 +2083,8 @@ export default function OrdersPage({ user }) {
             <h2 style={{ fontSize: 16, fontWeight: 900, marginBottom: 6 }}>{statusModal.label}</h2>
             <div style={{ fontSize: 13, color: '#64748b', marginBottom: 16 }}>
               {statusModal.order.customer_name || statusModal.order.customerName} ・ {statusModal.order.item_name || statusModal.order.itemName} ・ <b style={{ color: '#334155' }}>{statusModal.group
-                ? `${statusModal.group.length} 批・${statusModal.group.some(isApprox) ? '約 ' : ''}${statusModal.group.reduce((s, x) => s + (Number(x.quantity) || 0), 0)} 袋`
+                ? `${statusModal.group.length} 批・${cfQty.approx ? '約 ' : ''}${statusModal.group.reduce((s, x) => s + (cfQtyOf(x)?.quantity ?? (Number(x.quantity) || 0)), 0)} 袋`
+                : statusModal.order.status === 'preorder' && isApprox(statusModal.order) ? `${cfQty.approx ? '約 ' : ''}${cfQtyOf(statusModal.order)?.quantity ?? statusModal.order.quantity} 袋`
                 : `${isApprox(statusModal.order) ? '約 ' : ''}${statusModal.order.quantity} 袋`}</b>
             </div>
             {STAGE[statusModal.order.status]?.note && (
@@ -2058,12 +2100,8 @@ export default function OrdersPage({ user }) {
               </div>
             )}
             {statusModal.order.status === 'preorder' && <>
-              {statusModal.group ? (
-                <div className="op-group-confirm" style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 12, padding: '8px 12px', marginBottom: 12, fontSize: 13, color: '#166534', lineHeight: 1.7 }}>
-                  {statusModal.group.map((x, i) => { const ar = toIso(x.cs?.arrive || ''); return <div key={x.id}>第 {i + 1} 批：{ar ? `${mdw(ar)} 到` : '到貨日未定'}・{isApprox(x) ? '約 ' : ''}{x.quantity} 袋</div> })}
-                  <div style={{ color: '#64748b', fontSize: 12, marginTop: 4 }}>每批的出貨日不一樣：排好生產後，到卡片上按「🚚 定出貨日」。</div>
-                </div>
-              ) : <>
+              {statusModal.group ? <div className="op-group-confirm">{renderCfQty(statusModal.group)}</div> : <>
+                {isApprox(statusModal.order) && renderCfQty([statusModal.order])}
                 {renderConfWin(statusModal.order)}
                 {renderShipDate(shipSt, setShipP, false, parentOf(statusModal.order))}
                 {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
@@ -2137,12 +2175,15 @@ export default function OrdersPage({ user }) {
                 const o = statusModal.order, now = new Date().toISOString()
                 if (o.status === 'preorder' && statusModal.group) { // 分批卡：每一批都確認（出貨日、到貨日、生產區間各批自己的不動；結帳方式、付款日一起）
                   const g = statusModal.group, cust = o.customer_name || o.customerName
+                  const bad = g.findIndex(x => !cfQtyOf(x))
+                  if (bad >= 0) { setStatusErr(`第 ${bad + 1} 批的數量請填 1 以上的數字`); return }
                   const tEff = shipSt.terms || termsOf(cust)
                   for (const x of g) {
                     const cs = { ...(x.cs || {}), receivedAt: x.cs?.receivedAt || x.created_at, owner: x.cs?.owner || me, confirmedAt: now, confirmedBy: me, next: '' }
                     if (shipSt.payDate) { cs.payDate = shipSt.payDate; cs.leadDays = Number(shipSt.leadDays) || LEAD_DAYS; cs.due = dueOf(shipSt) }
                     if (tEff) cs.terms = tEff
-                    const { error } = await updateOrder(x.id, { status: 'pending', cs, updated_at: now }, '狀態已更新，但')
+                    if (cfQty.approx) cs.qtyApprox = true; else delete cs.qtyApprox
+                    const { error } = await updateOrder(x.id, { status: 'pending', ...cfQtyOf(x), cs, updated_at: now }, '狀態已更新，但')
                     if (error) { alert('狀態更新失敗：' + error.message); fetchOrders(); return }
                   }
                   rememberTerms(cust, tEff, shipSt.termsSave)
@@ -2150,6 +2191,7 @@ export default function OrdersPage({ user }) {
                 }
                 const updateData = { status: statusModal.nextStatus, updated_at: now }
                 if (o.status === 'pending') {
+                  if (!statusDate) { setStatusErr('請選排程生產日'); return }
                   updateData.scheduled_date = statusDate
                   const nb = Number(statusBarrels) || 0, cs = { ...(o.cs || {}) }
                   if (nb > 0) cs.barrels = nb; else delete cs.barrels
@@ -2179,6 +2221,12 @@ export default function OrdersPage({ user }) {
                   if (confWin.from) { updateData.cs.prodFrom = confWin.from; updateData.cs.prodTo = confWin.to } else { delete updateData.cs.prodFrom; delete updateData.cs.prodTo }
                   const tEff = shipSt.terms || termsOf(o.customer_name || o.customerName)
                   if (tEff) updateData.cs.terms = tEff; else delete updateData.cs.terms
+                  if (isApprox(o)) { // 原本是「約」：可以改量、取消「約」
+                    const q = cfQtyOf(o)
+                    if (!q) { setStatusErr('數量請填 1 以上的數字'); return }
+                    Object.assign(updateData, q)
+                    if (cfQty.approx) updateData.cs.qtyApprox = true; else delete updateData.cs.qtyApprox
+                  }
                 }
                 const { error } = await updateOrder(o.id, updateData, '狀態已更新，但')
                 if (error) { alert('狀態更新失敗：' + error.message); return }
