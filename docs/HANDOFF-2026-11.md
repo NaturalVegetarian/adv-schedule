@@ -263,3 +263,11 @@ window.addEventListener('message', async e => {
 - 預排客訂分頁：`clusterOf` 照到貨日（`arrKey`）排，同客戶群組內同品名 2 筆以上合成 `renderMultiCard`（`.op-multi`）：每批一列（✏️ 改、未成交），一個客服追蹤（`saveLog(o, grp)` 記到每一批），「確認訂單（N 批）」→ `openNext(o, grp)` → `statusModal.group`：每批都轉 `pending`，只套結帳方式／付款日，出貨日、到貨日、生產區間各批不動。
 - 新增表單：代工品有 `.op-last-batch`「客戶說 1 批」帶上一張同名單的箱數／袋數並勾約；加一批的數量 `onFocus` 全選。
 - `workday()`：新單、退回預排、記追蹤的預設下次追蹤日避開週末。群組標題單位改「袋」（`getPkgCount` 本來就是袋數）。
+
+### 排程看到貨日（2026-12-18）
+- `arriveOf(o)`（cs.arrive）、`ARR_WARN_DAYS = 14` 從 OrdersPage 匯出。沒有生產區間（cs.prodFrom/To）的單改用到貨日：
+  - `orderAnomalies` 的 `prod`：pending、沒排程生產日，且「區間 SOON_DAYS 天內」或「沒區間但到貨日 14 天內／已過」。異常區塊改名「生產快到了、還沒排」。
+  - 生產排程頁 `oemList`：沒區間顯示「M/D（週）到貨」，key 用到貨日排；14 天內 ⏰、到貨日當天或已過 ⚠；生產日 ≥ 到貨日另標 ⚠。
+  - 等待排程分頁：`clusterOf` 在 pending 也照「區間開始 → 到貨日 → 出貨日」排。
+- 排入行程：沒有區間時日期預設空白，沒選擋下「請選排程生產日」；`renderDueInfo` 多一行到貨日，生產日 ≥ 到貨日紅字。
+- 確認訂單：`cfQty`（{rows: {id: 箱數或袋數}, approx}）＋ `renderCfQty`。分批一定顯示、單張只有「約」的才顯示；有 box_count 的填箱數（每箱袋數＝quantity/box_count 不變），存回 quantity、box_count，取消「約」就刪 cs.qtyApprox。
