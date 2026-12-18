@@ -204,7 +204,7 @@ function csStats(orders, today) {
     if (cs.confirmedAt && inMonth(cs.confirmedAt)) {
       confirmed++; P(cs.owner || cs.confirmedBy).confirmed++ // 成果算在負責人身上
       const d = (new Date(cs.confirmedAt) - new Date(cs.receivedAt || o.created_at)) / 86400000
-      if (d >= 0) lead.push(d)
+      if (d >= 0 && !cs.direct) lead.push(d) // 新增時就勾「客戶已確定」的不算（0 天會把平均拉低）
     }
     if (o.status === LOST && cs.lostAt && inMonth(cs.lostAt)) { lost++; P(cs.owner || cs.lostBy).lost++ }
   })
@@ -317,7 +317,7 @@ export default function OrdersPage({ user }) {
     pack: EMPTY_PACK,
     merge: EMPTY_MERGE, // 存檔時放進 cs.merge（資料庫沒有 merge 欄位）
     payDate: '', leadDays: LEAD_DAYS, // 付款日、交期天數：存檔時放進 cs
-    prodFrom: '', prodTo: '', qtyApprox: false, prodHint: '', terms: '', termsSave: false, arrive: '', barrels: '', // 客戶指定生產區間、數量是大概的、大概什麼時候做、結帳方式、到貨日、桶數：存檔時放進 cs
+    prodFrom: '', prodTo: '', qtyApprox: false, prodHint: '', terms: '', termsSave: false, arrive: '', barrels: '', direct: false, batches: [], // 客戶已確定（直接進等待排程）、同品項其他批（到貨日＋數量）；客戶指定生產區間、數量是大概的、大概什麼時候做、結帳方式、到貨日、桶數：存檔時放進 cs
   }
   const [formData, setFormData] = useState(emptyForm)
 
@@ -472,7 +472,7 @@ export default function OrdersPage({ user }) {
     setFormError('')
     const k = boxKind(formData.box_type), per = Number(formData.items_per_box) || 0
     const sp = { ...(itemSpecs[name] || {}) }
-    if (!savedItems.includes(name) && specOem) sp.oem = true
+    if (!itemList.includes(name) && specOem) sp.oem = true
     if (Number(formData.weight_per_bag) > 0) sp.g = Number(formData.weight_per_bag)
     if (k && per > 0) { sp[k] = per; if (k === 'big') delete sp.perBox }
     if (formData.box_type) sp.box = formData.box_type
@@ -614,6 +614,8 @@ export default function OrdersPage({ user }) {
   const formIsPre = !editingOrderId || orders.find(o => o.id === editingOrderId)?.status === 'preorder' // 新單或預排中的單
   // 代工品：預排時只記「大概什麼時候做」；生產區間在「確認訂單」時填，確認後（或原本就有區間）才在這裡改
   const formOem = !!(itemSpecs[String(formData.item_name || '').trim()]?.oem || specOem || formData.pack?.oem)
+  // 品項清單：品項管理的品項＋有固定規格的品項（代工品也在裡面，客服不用自己打全名）
+  const itemList = [...savedItems, ...Object.keys(itemSpecs).filter(k => !savedItems.includes(k)).sort((a, b) => a.localeCompare(b, 'zh-Hant'))]
   const formShowWin = !!editingOrderId && (!formIsPre || !!prodWinOf(orders.find(o => o.id === editingOrderId)))
   const handleFormSubmit = e => {
     e.preventDefault()
@@ -639,6 +641,15 @@ export default function OrdersPage({ user }) {
       finalQty = Math.round(Number(formData.quantity)) || 0
       if (finalQty <= 0) { setFormError('請填寫訂購數量'); return }
     }
+    // 同品項其他批（新單才有）：每批要有數量；填箱數的話每批也是填箱數
+    const isNew = !editingOrderId
+    const batches = []
+    for (const [i, b] of (isNew ? formData.batches || [] : []).entries()) {
+      const n = Math.round(Number(b.qty)) || 0
+      if (n <= 0) { setFormError(`第 ${i + 2} 批請填${boxMode ? '箱數' : '袋數'}（不要這批就按 ✕）`); return }
+      batches.push({ quantity: boxMode ? n * perBoxNow : n, box_count: boxMode ? n : 0, arrive: b.arrive || '' })
+    }
+    if (formData.direct && isNew && !formData.arrive && batches.every(b => !b.arrive) && !formData.target_date) { setFormError('客戶已確定的單，請填到貨日（或出貨日）'); return }
 
     const data = {
       ...formData,
@@ -658,6 +669,7 @@ export default function OrdersPage({ user }) {
       },
       item_name: formData.item_name.trim(),
       merge: m.on ? { on: true, date: m.date, time: (m.time || '').trim(), place: m.place || '' } : EMPTY_MERGE,
+      direct: isNew && !!formData.direct, batches,
     }
     // 預排（新單、還在預排的單）：按一次就存；客戶確定時「確認訂單」視窗會再看一次。已確認的單改單：先跳確認視窗
     if (formIsPre) executeSave(data)
@@ -672,17 +684,19 @@ export default function OrdersPage({ user }) {
     const pre = (existingOrder?.status || 'preorder') === 'preorder'
     try {
       const now = new Date().toISOString()
-      const { merge, payDate, leadDays, prodFrom, prodTo, qtyApprox, prodHint, terms, termsSave, arrive, barrels, ...data } = d // 併櫃、付款日、生產區間、約略數量、大概時間、結帳方式、到貨日、桶數不是資料庫欄位，放進 cs
+      const { merge, payDate, leadDays, prodFrom, prodTo, qtyApprox, prodHint, terms, termsSave, arrive, barrels, direct, batches = [], ...data } = d // 併櫃、付款日、生產區間、約略數量、大概時間、結帳方式、到貨日、桶數不是資料庫欄位，放進 cs
       const row = {
         id, ...data,
-        status: existingOrder?.status || 'preorder', // 新接的單先放「預排客訂」，客服確認後才到等待排程
+        status: existingOrder?.status || (direct ? 'pending' : 'preorder'), // 新接的單先放「預排客訂」，客服確認後才到等待排程；客戶已確定的直接到等待排程
         created_at: existingOrder?.created_at || now,
         created_by: user?.session?.user?.id,
         updated_at: now
       }
       if (!existingOrder) { // 新單：負責人＝接單的人，明天追蹤（之後在卡片「＋ 記一筆追蹤」改）
         const next = addDays(todayIso(), 1)
-        row.cs = { receivedAt: now, owner: me, next, logs: [{ at: now, by: me, note: '接單', next, kind: 'new' }] }
+        row.cs = direct // 客戶已確定：直接算確認（不用追蹤）；direct 標記：不算進「平均確認天數」
+          ? { receivedAt: now, owner: me, next: '', confirmedAt: now, confirmedBy: me, direct: true, logs: [{ at: now, by: me, note: '接單（客戶已確定）', next: '', kind: 'new' }] }
+          : { receivedAt: now, owner: me, next, logs: [{ at: now, by: me, note: '接單', next, kind: 'new' }] }
       } else row.cs = { ...(existingOrder.cs || {}) }
       row.cs = applyShip(row.cs, { payDate, leadDays, merge, arrive })
       if (prodFrom && prodTo) { row.cs.prodFrom = prodFrom; row.cs.prodTo = prodTo } else { delete row.cs.prodFrom; delete row.cs.prodTo }
@@ -690,7 +704,7 @@ export default function OrdersPage({ user }) {
       if (String(prodHint || '').trim()) row.cs.prodHint = String(prodHint).trim(); else delete row.cs.prodHint
       if (Number(barrels) > 0) row.cs.barrels = Number(barrels); else delete row.cs.barrels // 桶數（沒填＝自動算）
       // 這張單的結帳方式（沒選就是客戶平常的）；預排不填結帳方式，到「確認訂單」時才定
-      const termsEff = terms || (pre ? '' : termsOf(data.customer_name))
+      const termsEff = terms || (pre && !direct ? '' : termsOf(data.customer_name))
       if (termsEff) row.cs.terms = termsEff; else delete row.cs.terms
       let { error } = await supabase.from('adv_orders').upsert(row)
       const missing = []
@@ -700,17 +714,26 @@ export default function OrdersPage({ user }) {
         ;({ error } = await supabase.from('adv_orders').upsert(row))
       }
       if (error) throw error
+      // 同品項其他批：一批一張單（數量、到貨日不一樣，出貨日之後再定）
+      for (const [i, b] of batches.entries()) {
+        const cs = { ...row.cs }
+        if (b.arrive && !merge?.on) cs.arrive = b.arrive; else delete cs.arrive
+        const r2 = { ...row, id: `order_${Date.now() + i + 1}`, quantity: b.quantity, box_count: b.box_count, target_date: '', cs }
+        missing.forEach(c => delete r2[c])
+        const { error: e2 } = await supabase.from('adv_orders').upsert(r2)
+        if (e2) throw new Error(`第 1～${i + 1} 批已存，第 ${i + 2} 批沒存到：${e2.message}`)
+      }
       if (missing.length) alert('訂單已存，但' + colMsg(missing))
       rememberTerms(data.customer_name, termsEff, termsSave)
       fetchOrders()
       if (submitActionRef.current === 'continue' && !editingOrderId) { // 存好，再加一個品項：客戶、日期留著，品項、數量清空
-        setFormData(p => ({ ...p, item_name: '', quantity: '', notes: '', pack: { ...EMPTY_PACK, ...(p.pack || {}), checks: {} } }))
+        setFormData(p => ({ ...p, item_name: '', quantity: '', notes: '', batches: [], pack: { ...EMPTY_PACK, ...(p.pack || {}), checks: {} } }))
         setBoxCountInput(''); setPackOpen(false); setFormError('')
         setIsConfirmOpen(false); setPendingOrderData(null)
-        showToast(`「${data.item_name}」已放進預排客訂 ✅ 接著填下一個品項`)
+        showToast(`「${data.item_name}」${batches.length ? `${batches.length + 1} 批` : ''}已放進${direct ? '等待排程' : '預排客訂'} ✅ 接著填下一個品項`)
       } else {
         setIsConfirmOpen(false); setPendingOrderData(null); closeForm()
-        showToast(editingOrderId ? '訂單修改成功 ✅' : '訂單已放進「預排客訂」✅')
+        showToast(editingOrderId ? '訂單修改成功 ✅' : `${batches.length ? `${batches.length + 1} 張單（${batches.length + 1} 批）` : '訂單'}已放進「${direct ? '等待排程' : '預排客訂'}」✅`)
       }
     } catch (err) { alert('儲存失敗：' + (err.message || JSON.stringify(err))) }
     finally { savingRef.current = false }
@@ -1629,7 +1652,8 @@ export default function OrdersPage({ user }) {
               const bPkg = bAct.reduce((s, o) => s + getPkgCount(o), 0)
               const bBox = bAct.reduce((s, o) => s + getBoxCount(o), 0)
               const bm = batch.map(mergeOf).find(x => x.on && x.date)
-              const ba = bm ? '' : (batch.map(o => toIso(o.cs?.arrive || '')).find(Boolean) || '') // 到貨日
+              const arrs = bm ? [] : [...new Set(batch.map(o => toIso(o.cs?.arrive || '')).filter(Boolean))] // 到貨日：一樣就寫在標題，不一樣就寫在每張卡片
+              const ba = arrs.length === 1 ? arrs[0] : '', multiArr = arrs.length > 1
               return (
               <div key={gKey} style={{ background: '#fff', borderRadius: 24, border: `1px solid ${th.border}`, overflow: 'hidden', marginBottom: 16, breakInside: 'avoid' }}>
                 {/* 母客戶＋出貨日標題列：筆數、包數、箱數算整批 */}
@@ -1642,10 +1666,11 @@ export default function OrdersPage({ user }) {
                     <span className="op-batch-total" style={{ fontSize: 13, color: 'rgba(255,255,255,.92)', fontWeight: 700 }}>共{batch.length}筆・{bAct.some(isApprox) ? '約' : ''}{bPkg}包{bBox > 0 ? `・${bAct.some(isApprox) ? '約' : ''}${bBox}箱` : ''}</span>
                   </div>
                 </div>
-                {(others.length > 0 || bm || ba) && (
+                {(others.length > 0 || bm || ba || multiArr) && (
                   <div className="op-batch-strip" style={{ background: th.bg, borderBottom: `1px solid ${th.border}`, padding: '6px 16px', fontSize: 13, color: th.accent, display: 'flex', flexWrap: 'wrap', gap: '4px 12px', alignItems: 'center' }}>
                     {bm && <span style={{ fontWeight: 800 }}>🚢 {mergeTxt(bm)}</span>}
                     {ba && <span className="op-batch-arrive" style={{ fontWeight: 800 }}>📦 {mdw(ba)} 到貨</span>}
+                    {multiArr && <span className="op-batch-arrive" style={{ fontWeight: 800 }}>📦 到貨日不一樣，看每張卡片</span>}
                     {others.length > 0 && (
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         本區 {allOrders.length} 筆，同批另有
@@ -1755,6 +1780,7 @@ export default function OrdersPage({ user }) {
                             💰 等付款（收到款再排生產）
                           </span>
                         )}
+                        {multiArr && o.cs?.arrive && <span className="op-card-arrive" style={{ fontSize: 12, background: '#f0fdf4', color: '#166534', border: '1px solid #bbf7d0', padding: '1px 8px', borderRadius: 6, fontWeight: 800 }}>📦 {mdw(toIso(o.cs.arrive))} 到貨</span>}
                         {o.notes && <span style={{ fontSize: 12, background: '#f8fafc', color: '#475569', padding: '2px 8px', borderRadius: 6 }}>📝 {o.notes}</span>}
                         {o.cs?.invoicedAt && ['prepared', 'shipped'].includes(o.status) && <span className="op-inv-chip" style={{ fontSize: 12, background: '#fff7ed', color: '#9a3412', border: '1px solid #fed7aa', padding: '1px 8px', borderRadius: 6, fontWeight: 800 }}>🧾 銷貨單已打{o.cs.invoiceNo ? ` ${o.cs.invoiceNo}` : ''}・已通知客人（{mdOf(o.cs.invoicedAt)}{o.cs.invoicedBy ? ' ' + o.cs.invoicedBy : ''}）</span>}
                         {o.cs?.prepNote && <span className="op-prep-note" style={{ fontSize: 12, background: '#f0fdf4', color: '#166534', padding: '2px 8px', borderRadius: 6 }}>📦 備貨備註：{o.cs.prepNote}</span>}
@@ -2218,7 +2244,7 @@ export default function OrdersPage({ user }) {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, borderBottom: '1px solid #f1f5f9', paddingBottom: 12 }}>
               <div>
                 <h2 style={{ fontSize: 16, fontWeight: 900 }}>{!editingOrderId ? '新增客訂' : formIsPre ? '修改預排客訂' : '修改訂單'}</h2>
-                {!editingOrderId && <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>先放進「預排客訂」；客戶確定了，在卡片按「確認訂單」</div>}
+                {!editingOrderId && <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>{formData.direct ? '客戶已確定：存檔直接進「等待排程」' : '先放進「預排客訂」；客戶確定了，在卡片按「確認訂單」'}</div>}
               </div>
               <button type="button" onClick={closeForm} style={{ background: '#f8fafc', border: 'none', borderRadius: '50%', width: 32, height: 32, cursor: 'pointer' }}>✕</button>
             </div>
@@ -2236,12 +2262,12 @@ export default function OrdersPage({ user }) {
               <div style={{ fontSize: 13, color: '#94a3b8', fontWeight: 700, marginBottom: 4 }}>品項規格 *<span style={{ fontWeight: 400, marginLeft: 6 }}>（打字搜尋或從清單選）</span></div>
               <input type="text" name="item_name" list="op-item-list" value={formData.item_name} onChange={e => pickItem(e.target.value)} placeholder="例：里仁剝皮辣椒" aria-label="品項規格" autoComplete="off"
                 style={{ width: '100%', background: '#f8fafc', border: 'none', borderRadius: 12, padding: '12px 14px', fontWeight: 700, fontFamily: 'inherit', fontSize: 15 }} />
-              <datalist id="op-item-list">{savedItems.map(f => <option key={f} value={f} />)}</datalist>
+              <datalist id="op-item-list">{itemList.map(f => <option key={f} value={f} label={itemSpecs[f]?.oem ? '🏭 代工品' : undefined} />)}</datalist>
               {(() => { // 選到清單裡的品項：顯示帶入的固定規格
                 const nm = formData.item_name.trim()
                 if (!nm) return null
                 const sp = itemSpecs[nm]
-                if (!savedItems.includes(nm)) return <div className="op-item-spec" style={{ fontSize: 12, color: '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>清單裡沒有這個品項，客製品照打就好；固定品項：打開下面「🚛 包裝與理貨」填好包材，按「💾 存成固定規格」。</div>
+                if (!itemList.includes(nm)) return <div className="op-item-spec" style={{ fontSize: 12, color: '#94a3b8', marginTop: 4, lineHeight: 1.5 }}>清單裡沒有這個品項，客製品照打就好；固定品項：打開下面「🚛 包裝與理貨」填好包材，按「💾 存成固定規格」。</div>
                 if (!sp) return null
                 const parts = [sp.g ? `${sp.g}g/袋` : '', specBoxTxt(sp), sp.pack ? `包材 ${packTxt(sp.pack) || '不用內包裝、貼紙'}` : ''].filter(Boolean)
                 return (
@@ -2315,18 +2341,59 @@ export default function OrdersPage({ user }) {
 
             {/* 5. 預排：大概什麼時候做（代工）、預計出貨日（選填）。排程生產日、到貨日、結帳方式、付款日、併櫃到「確認訂單」才填 */}
             {formIsPre && <>
-              {formOem && (
+              {!editingOrderId && (
+                <label className="op-direct" style={{ display: 'flex', alignItems: 'flex-start', gap: 8, background: formData.direct ? '#ecfdf5' : '#f8fafc', border: `1px solid ${formData.direct ? '#6ee7b7' : '#e2e8f0'}`, borderRadius: 14, padding: '10px 12px', marginBottom: 10, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={!!formData.direct} onChange={e => { setFormData(p => ({ ...p, direct: e.target.checked })); if (formError) setFormError('') }} aria-label="客戶已經確定要了" style={{ width: 18, height: 18, marginTop: 1 }} />
+                  <span>
+                    <span style={{ fontSize: 14, fontWeight: 800, color: formData.direct ? '#047857' : '#334155' }}>✅ 客戶已經確定要了</span>
+                    <span style={{ display: 'block', fontSize: 12, color: '#64748b', marginTop: 2 }}>勾了：存檔直接進「等待排程」，不用再按「確認訂單」。還在問、還沒確定就不要勾。</span>
+                  </span>
+                </label>
+              )}
+              {formOem && !formData.direct && !formData.arrive && (
                 <div className="op-prodhint" style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 14, padding: '10px 12px', marginBottom: 10 }}>
-                  <div style={{ fontSize: 13, color: '#92400e', fontWeight: 800, marginBottom: 6 }}>🗓 大概什麼時候做 <span style={{ fontWeight: 400, color: '#a16207', fontSize: 12 }}>（代工：客戶怎麼說就怎麼寫；選填）</span></div>
-                  <input type="text" name="prodHint" value={formData.prodHint || ''} onChange={handleInputChange} maxLength={20} placeholder="例：月底、12 月上旬" aria-label="大概什麼時候做" style={{ width: '100%', background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '9px 10px', fontFamily: 'inherit', fontSize: 15 }} />
-                  <div style={{ fontSize: 12, color: '#a16207', marginTop: 6 }}>客戶給了幾號～幾號，到卡片上按「確認訂單」時再填生產區間。</div>
+                  <div style={{ fontSize: 13, color: '#92400e', fontWeight: 800, marginBottom: 6 }}>🗓 大概什麼時候做 <span style={{ fontWeight: 400, color: '#a16207', fontSize: 12 }}>（代工：客戶還沒說到貨日，怎麼說就怎麼寫；選填）</span></div>
+                  <input type="text" name="prodHint" value={formData.prodHint || ''} onChange={handleInputChange} maxLength={20} placeholder="例：月底、12 月上旬" aria-label="大概什麼時候做" style={{ width: '100%', background: '#fff', border: '1px solid #fde68a', borderRadius: 10, padding: '8px 10px', fontFamily: 'inherit', fontSize: 15 }} />
                 </div>
               )}
               {renderFormWin()}
-              <div className="op-pre-ship" style={{ marginBottom: 12 }}>
-                <div style={{ fontSize: 13, color: '#ef4444', fontWeight: 700, marginBottom: 4 }}>預計出貨日<span style={{ fontWeight: 400, color: '#94a3b8', fontSize: 12 }}>（客戶希望哪天出貨；不知道先空著）</span></div>
-                <input type="date" name="target_date" value={formData.target_date} onChange={handleInputChange} aria-label="預計出貨日" style={{ width: '100%', background: '#fef2f2', border: 'none', borderRadius: 12, padding: '10px', fontFamily: 'inherit' }} />
-              </div>
+              {(() => { // 到貨日（客戶通常只說哪天要到）、出貨日（選填）；新單可以加好幾批（不同到貨日）
+                const bs = formData.batches || []
+                const setB = (i, patch) => setFormData(p => ({ ...p, batches: (p.batches || []).map((b, j) => (j === i ? { ...b, ...patch } : b)) }))
+                const unit = boxMode ? '箱' : '袋'
+                const firstQty = boxMode ? boxCountInput : formData.quantity
+                const dIn = { width: '100%', minWidth: 0, background: '#fff', border: '1px solid #bbf7d0', borderRadius: 10, padding: '8px', fontFamily: 'inherit', fontSize: 15 }
+                return (
+                  <div className="op-pre-ship" style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 14, padding: '10px 12px', marginBottom: 12 }}>
+                    <div style={{ fontSize: 13, color: '#166534', fontWeight: 800, marginBottom: 6 }}>📦 到貨日 <span style={{ fontWeight: 400, color: '#15803d', fontSize: 12 }}>（客戶說哪天要到；{formData.direct ? '必填' : '不知道先空著'}）</span></div>
+                    <div style={{ display: 'grid', gridTemplateColumns: bs.length ? '44px 1fr 90px 28px' : '1fr', gap: 6, alignItems: 'center' }}>
+                      {bs.length > 0 && <span style={{ fontSize: 13, fontWeight: 800, color: '#166534' }}>第 1 批</span>}
+                      <input type="date" name="arrive" value={formData.arrive || ''} onChange={handleInputChange} aria-label="到貨日" style={dIn} />
+                      {bs.length > 0 && <span style={{ fontSize: 13, color: '#166534', textAlign: 'right' }}>{firstQty || '—'} {unit}</span>}
+                      {bs.length > 0 && <span />}
+                      {bs.map((b, i) => [
+                        <span key={`l${i}`} style={{ fontSize: 13, fontWeight: 800, color: '#166534' }}>第 {i + 2} 批</span>,
+                        <input key={`d${i}`} type="date" value={b.arrive} onChange={e => setB(i, { arrive: e.target.value })} aria-label={`第 ${i + 2} 批到貨日`} style={dIn} />,
+                        <span key={`q${i}`} style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+                          <input type="number" min="0" value={b.qty} onChange={e => setB(i, { qty: e.target.value })} aria-label={`第 ${i + 2} 批${boxMode ? '箱數' : '袋數'}`} style={{ ...dIn, padding: '8px 4px', textAlign: 'center' }} />
+                          <span style={{ fontSize: 12, color: '#166534' }}>{unit}</span>
+                        </span>,
+                        <button key={`x${i}`} type="button" onClick={() => setFormData(p => ({ ...p, batches: (p.batches || []).filter((_, j) => j !== i) }))} aria-label={`刪除第 ${i + 2} 批`}
+                          style={{ background: '#fff', border: '1px solid #bbf7d0', borderRadius: 8, height: 32, color: '#15803d', cursor: 'pointer', fontFamily: 'inherit' }}>✕</button>,
+                      ])}
+                    </div>
+                    {!editingOrderId && (
+                      <button type="button" className="op-add-batch" onClick={() => setFormData(p => ({ ...p, batches: [...(p.batches || []), { arrive: '', qty: firstQty || '' }] }))}
+                        style={{ marginTop: 8, background: 'none', border: 'none', color: '#047857', fontWeight: 800, fontSize: 13, cursor: 'pointer', padding: 0, fontFamily: 'inherit' }}>
+                        ＋ 加一批（同品項，不同到貨日）
+                      </button>
+                    )}
+                    {bs.length > 0 && <div style={{ fontSize: 12, color: '#15803d', marginTop: 4 }}>共 {bs.length + 1} 批，存檔會變成 {bs.length + 1} 張單（每批一張，生產排程科分開排）</div>}
+                    <div style={{ fontSize: 12, color: '#475569', fontWeight: 700, margin: '10px 0 4px' }}>預計出貨日 <span style={{ fontWeight: 400, color: '#94a3b8' }}>（選填；{bs.length ? '只放第 1 批，其他批' : ''}排好生產再到卡片定）</span></div>
+                    <input type="date" name="target_date" value={formData.target_date} onChange={handleInputChange} aria-label="預計出貨日" style={{ ...dIn, border: '1px solid #e2e8f0' }} />
+                  </div>
+                )
+              })()}
             </>}
 
             {/* 6. 特殊備註 */}
@@ -2465,7 +2532,7 @@ export default function OrdersPage({ user }) {
                       </div>
                       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                         <button type="button" onClick={saveFixedSpec} style={{ background: '#fff', border: '1px solid #7c3aed', color: '#6d28d9', borderRadius: 10, padding: '6px 12px', fontWeight: 800, fontSize: 13, cursor: 'pointer', fontFamily: 'inherit' }}>💾 {fixed ? '更新固定規格' : '存成固定規格'}</button>
-                        {!savedItems.includes(nm) && (
+                        {!itemList.includes(nm) && (
                           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13, fontWeight: 800, color: '#92400e', cursor: 'pointer' }}>
                             <input type="checkbox" checked={specOem} onChange={e => setSpecOem(e.target.checked)} aria-label="新品項是代工品" style={{ width: 15, height: 15 }} />🏭 代工品（不進生產排程、庫存）
                           </label>
