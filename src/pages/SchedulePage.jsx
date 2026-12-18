@@ -3,7 +3,7 @@ import { supabase } from '../lib/supabase'
 import { fmtDT, loadPage, loadLogs, savePageData, addLog, AdjustLog } from '../lib/pageSave'
 import { DEFAULT_PPB, DEFAULT_MAX_CAP, isoOf, parseIso, addDays, wdOf, mdOf, todayIso, toIso, WD } from '../lib/flavors'
 import { flavorGroups } from './SalesPage' // 品項與分類跟著銷售計畫
-import { orderAnomalies, shipDateOf, isOemOrder, prodWinOf, prodHintOf, isApprox } from './OrdersPage'
+import { orderAnomalies, useDeadlineClock, PREP_CUTOFF, shipDateOf, isOemOrder, prodWinOf, prodHintOf, isApprox } from './OrdersPage'
 
 // ③ 生產排程（生產排程科）＝ Excel「3.生產排程表」＋「庫存量預估表」
 // 每日庫存 ＝ 前一天庫存 − 每日預估銷售量（含節日加乘）− 當天已確定銷售量 ＋ 當天入庫量
@@ -385,7 +385,8 @@ export default function SchedulePage() {
   }, [L])
 
   // 客訂異常（逾期未出貨／即將到期還沒備貨／已排生產、出貨日還沒定）：規則跟「客訂管理 → 異常狀態（生產部）」同一套
-  const anomaly = useMemo(() => orderAnomalies(orders, today), [orders, today])
+  const { afterCut } = useDeadlineClock()
+  const anomaly = useMemo(() => orderAnomalies(orders, today, afterCut), [orders, today, afterCut])
 
   // 客訂出貨清單（整合在生產排程表上方）：今天以後、還沒出貨的客訂，依出貨日排序
   // 已過出貨日、未填出貨日的屬於異常，到客訂管理的「異常狀態」處理
@@ -848,6 +849,8 @@ export default function SchedulePage() {
             anomaly.soon.length > 0 && `即將到期還沒備貨 ${anomaly.soon.length}`,
             anomaly.noDate.length > 0 && `已排生產、出貨日還沒定 ${anomaly.noDate.length}`,
             anomaly.prod.length > 0 && `生產區間快到還沒排 ${anomaly.prod.length}`,
+            anomaly.pack.length > 0 && `包材沒在前一天備妥 ${anomaly.pack.length}`,
+            anomaly.prep.length > 0 && `完成備貨超過 ${PREP_CUTOFF} ${anomaly.prep.length}`,
           ].filter(Boolean).join('、')}），請到「客訂管理 → 異常狀態（生產部）」查看處理。
         </div>
       )}

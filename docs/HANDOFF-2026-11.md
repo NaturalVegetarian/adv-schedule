@@ -150,6 +150,8 @@ window.addEventListener('message', async e => {
 | `qtyApprox` | 數量是大概的（約） | 新增、改單 |
 | `barrels` | 桶數（沒有＝自動算） | 排入行程、改單 |
 | `preparedAt`／`preparedBy` | 完成備貨日期、誰按的（2026-12-14 起才有記） | 完成備貨 |
+| `packedAt`／`packedBy` | 按「包材備妥」的實際時間（ISO）、誰按的（2026-12-18 起） | 包材準備 |
+| `prepDoneAt` | 按「完成備貨」的實際時間（ISO；`preparedAt` 是可選的日期），看有沒有 15:30 前（2026-12-18 起） | 完成備貨 |
 | `prepQty` | 實際備貨數量（袋；跟訂單不一樣、或訂單是「約」才記；不改 `quantity`、庫存、生產日曆）→ 卡片把原本的數量劃掉、大字顯示實際數量，箱數、整批合計、「等你定出貨日」那一行、定出貨日視窗（`qtyTxt`）、出貨的 Google 日曆內容也用它（`actualOf`；已經加好的日曆不會自己改） | 完成備貨 |
 | `prepNote` | 完成備貨的備註 →卡片「📦 備貨備註」 | 完成備貨 |
 | `custToldAt`／`invoicedAt`／`invoicedBy` | 打單出貨：已通知客人、已打銷貨單（兩個都勾才能送出）、日期、誰 →「確認出貨」卡片「🧾 銷貨單已打…」 | 打單完成 |
@@ -246,3 +248,8 @@ window.addEventListener('message', async e => {
 | GitHub（入口） | https://github.com/NaturalVegetarian/company-portal |
 | Supabase 專案 | `gxpcnasitosnjgcxemcm`（nature-veg-system） |
 | 預排客訂 SOP（Claude 文件，只有使用者看得到） | https://claude.ai/artifact/Ur36r5K9ja7vAuU9s9enph |
+
+### 壓時間（2026-12-18）
+- `orderAnomalies` 多 `pack`（到了排程生產日還在包材準備）、`prep`（生產日當天過 `PREP_CUTOFF`＝15:30 或生產日已過，還在完成備貨；卡在包材準備的不重複算）。
+- `useDeadlineClock()`：每分鐘看一次，只有換日或過 15:30 才重算；客訂管理、生產排程頁都用。
+- 包材準備／完成備貨卡片有 `.op-deadline` ⏰ 期限（灰→當天橘→超過紅）。「前一天」照日曆算，週一生產的期限是週日。

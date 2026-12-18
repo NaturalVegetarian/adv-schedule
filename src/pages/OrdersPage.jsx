@@ -24,6 +24,18 @@ const STAGE = {
 // 異常狀態（生產部）：不是流程中的一關，而是系統自動整理「出貨有問題」的客訂，給生產部長做異常通知
 const ANOMALY = 'anomaly'
 const SOON_DAYS = 2 // 幾天內要出貨、卻還沒完成備貨，算「即將到期」
+// 壓時間：包材準備＝排程生產日「前一天」要按包材備妥；完成備貨＝生產日當天 PREP_CUTOFF 前要按完成備貨。沒做到就跳異常
+export const PREP_CUTOFF = '15:30'
+const hmNow = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+const sdOfOrder = o => toIso(o.scheduled_date || o.scheduledDate)
+// 每分鐘看一次時間：只有「換日」或「過了 15:30」才會讓畫面重算（值一樣 React 不會重畫）
+export function useDeadlineClock() {
+  const key = () => `${todayIso()}|${hmNow() >= PREP_CUTOFF ? 1 : 0}`
+  const [k, setK] = useState(key)
+  useEffect(() => { const t = setInterval(() => setK(key()), 60000); return () => clearInterval(t) }, [])
+  const [today, pm] = k.split('|')
+  return { today, afterCut: pm === '1' }
+}
 const ACTIVE = ['pending', 'packaging', 'scheduled', 'invoicing', 'prepared'] // 已確認、還沒出貨（生產部要處理的）
 const LOST = 'cancelled' // 預排客訂沒成交
 const STATUS_LABEL = Object.fromEntries(STATES.map(s => [s, STAGE[s].tab]))
@@ -228,11 +240,16 @@ const pct = (a, b) => (b > 0 ? `${Math.round((a / b) * 100)}%` : '—')
 //   即將到期＝SOON_DAYS 天內要出貨，但還在等待排程／包材準備／完成備貨（還沒備好貨）
 //   出貨日還沒定＝已排入生產（過了等待排程）還沒有出貨日；等待排程還沒定出貨日是正常的（排好生產客服再定）
 //   生產區間快到了＝客戶指定的生產區間 SOON_DAYS 天內開始（或已經過了），還在等待排程、沒有排程生產日
-export function orderAnomalies(orders, today = todayIso()) {
+//   包材沒在前一天好＝到了排程生產日（或已過），還在包材準備
+//   完成備貨超過 15:30＝生產日當天過了 PREP_CUTOFF（或生產日已過），還在完成備貨（卡在包材準備的算上一項，不重複）
+export function orderAnomalies(orders, today = todayIso(), afterCut = hmNow() >= PREP_CUTOFF) {
   const soon = addDays(today, SOON_DAYS)
-  const res = { late: [], soon: [], noDate: [], prod: [] }
+  const res = { late: [], soon: [], noDate: [], prod: [], pack: [], prep: [] }
   orders.forEach(o => {
     if (!ACTIVE.includes(o.status)) return
+    const sd = sdOfOrder(o)
+    if (sd && o.status === 'packaging' && sd <= today) res.pack.push(o)
+    if (sd && o.status === 'scheduled' && (sd < today || (sd === today && afterCut))) res.prep.push(o)
     const w = prodWinOf(o)
     if (w && o.status === 'pending' && !toIso(o.scheduled_date || o.scheduledDate) && w.from <= soon) res.prod.push(o)
     const td = shipDateOf(o)
@@ -243,7 +260,9 @@ export function orderAnomalies(orders, today = todayIso()) {
   const byDate = (a, b) => shipDateOf(a).localeCompare(shipDateOf(b))
   res.late.sort(byDate); res.soon.sort(byDate)
   res.prod.sort((a, b) => prodWinOf(a).from.localeCompare(prodWinOf(b).from))
-  res.total = new Set([...res.late, ...res.soon, ...res.noDate, ...res.prod].map(o => o.id)).size // 同一筆有兩種問題只算一筆
+  const bySd = (a, b) => sdOfOrder(a).localeCompare(sdOfOrder(b))
+  res.pack.sort(bySd); res.prep.sort(bySd)
+  res.total = new Set([...res.late, ...res.soon, ...res.noDate, ...res.prod, ...res.pack, ...res.prep].map(o => o.id)).size // 同一筆有兩種問題只算一筆
   return res
 }
 
@@ -860,7 +879,7 @@ export default function OrdersPage({ user }) {
 
   // 搜尋口味或客戶；在完成出貨分頁有輸入搜尋時，查全部月份
   const kw = filterFlavor.trim()
-  const todayStr = todayIso()
+  const { today: todayStr, afterCut } = useDeadlineClock() // 換日、過 15:30 時異常會自己更新
   const csRankOf = o => { const st = csState(o, todayStr); return [st.shipSoon ? 0 : 1, CS_RANK[st.st], st.next || '9999'] }
   const filteredOrders = sortedOrders
     .filter(o => o.status === activeTab)
@@ -902,7 +921,7 @@ export default function OrdersPage({ user }) {
   const daysBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / 86400000)
 
   // ── 異常狀態：逾期未出貨／即將到期還沒備貨／未填出貨日（已完成出貨的不算） ──
-  const anomalies = useMemo(() => orderAnomalies(orders, todayStr), [orders, todayStr])
+  const anomalies = useMemo(() => orderAnomalies(orders, todayStr, afterCut), [orders, todayStr, afterCut])
 
   // 推進到下一關（各分頁卡片與異常狀態共用）
   const openNext = o => {
@@ -1499,6 +1518,10 @@ export default function OrdersPage({ user }) {
         tag: o => `逾期 ${daysBetween(tdOf(o), todayStr)} 天` },
       { key: 'soon', icon: '🟠', title: '即將到期、還沒備貨', desc: `${SOON_DAYS} 天內要出貨，但還在等待排程／包材準備／完成備貨`, color: '#c2410c', list: anomalies.soon.filter(match),
         tag: o => { const d = daysBetween(todayStr, tdOf(o)); return d === 0 ? '今天要出貨' : `${d} 天後出貨` } },
+      { key: 'pack', icon: '🟣', title: '包材沒在生產前一天備妥', desc: '排程生產日的前一天要按「包材備妥」，現在還在包材準備', color: '#7c3aed', list: anomalies.pack.filter(match),
+        tag: o => { const sd = sdOfOrder(o); return sd === todayStr ? '今天就要生產' : `生產日已過 ${daysBetween(sd, todayStr)} 天` } },
+      { key: 'prep', icon: '🟤', title: `完成備貨超過 ${PREP_CUTOFF}`, desc: `生產日當天 ${PREP_CUTOFF} 前要按「完成備貨」`, color: '#b45309', list: anomalies.prep.filter(match),
+        tag: o => { const sd = sdOfOrder(o); return sd === todayStr ? `已過 ${PREP_CUTOFF}` : `生產日已過 ${daysBetween(sd, todayStr)} 天` } },
       { key: 'prod', icon: '🟡', title: '生產區間快到了、還沒排', desc: `客戶指定的生產區間 ${SOON_DAYS} 天內開始（或已經過了），還在等待排程`, color: '#a16207', list: anomalies.prod.filter(match),
         tag: o => { const w = prodWinOf(o); return w.to < todayStr ? `已過區間 ${daysBetween(w.to, todayStr)} 天` : w.from <= todayStr ? `區間到 ${mdOf(w.to)}` : `${daysBetween(todayStr, w.from)} 天後開始` } },
       { key: 'nodate', icon: '⚪', title: '出貨日還沒定', desc: '已排好生產，還沒定出貨日（「打單出貨」分頁上方，按「🚚 定出貨日」）', color: '#64748b', list: anomalies.noDate.filter(match),
@@ -1509,7 +1532,7 @@ export default function OrdersPage({ user }) {
     return (
       <div>
         <div style={{ background: '#fff', border: '1px solid #fecdd3', borderRadius: 16, padding: '10px 14px', marginBottom: 14, fontSize: 14, color: '#881337', lineHeight: 1.7 }}>
-          <strong>生產部長異常通知：</strong>系統自動整理出貨有問題的客訂，「卡在」標示目前在哪一關、由哪一科負責。
+          <strong>生產部長異常通知：</strong>系統自動整理出貨有問題、時間沒趕上的客訂，「卡在」標示目前在哪一關、由哪一科負責。
           已經出貨的按「確認出貨」完成；延期的按「✏️ 改出貨日」。處理好就會自動從這裡消失。
         </div>
         {sections.map(sec => sec.list.length > 0 && (
@@ -1537,7 +1560,7 @@ export default function OrdersPage({ user }) {
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         {sec.key === 'nodate'
                           ? <button onClick={() => openShip(o)} style={btn}>🚚 定出貨日</button>
-                          : <button onClick={() => openEditForm(o)} style={btn}>✏️ 改出貨日</button>}
+                          : <button onClick={() => openEditForm(o)} style={btn}>{sec.key === 'pack' || sec.key === 'prep' ? '✏️ 改生產日' : '✏️ 改出貨日'}</button>}
                         <button onClick={() => setActiveTab(o.status)} style={btn}>前往「{STAGE[o.status]?.tab}」</button>
                         {NEXT_ACTION[o.status] && (
                           <button onClick={() => openNext(o)} style={{ ...btn, background: st.header, color: '#fff', border: 'none', fontWeight: 700 }}>{NEXT_ACTION[o.status]} ›</button>
@@ -1812,6 +1835,14 @@ export default function OrdersPage({ user }) {
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 8, borderTop: '1px dashed #f1f5f9' }}>
                         <div style={{ fontSize: 12, color: '#94a3b8' }}>
                           {(o.scheduled_date||o.scheduledDate) && <div>排程：{o.scheduled_date||o.scheduledDate}</div>}
+                          {(o.status === 'packaging' || o.status === 'scheduled') && sdOfOrder(o) && (() => { // 壓時間：期限提示（過了變紅、當天變橘）
+                            const sd = sdOfOrder(o), isPack = o.status === 'packaging'
+                            const due = isPack ? addDays(sd, -1) : sd
+                            const late = isPack ? sd <= todayStr : (sd < todayStr || (sd === todayStr && afterCut))
+                            const near = !late && due === todayStr
+                            const txt = isPack ? `包材 ${mdOf(due)}（${wdOf(due).slice(1)}）前要好` : `${mdOf(sd)}（${wdOf(sd).slice(1)}）${PREP_CUTOFF} 前完成備貨`
+                            return <div className="op-deadline" style={{ fontWeight: 800, color: late ? '#dc2626' : near ? '#c2410c' : '#64748b' }}>⏰ {txt}{late ? '　⚠ 已超過' : near ? '　（今天）' : ''}</div>
+                          })()}
                           {o.status !== 'preorder' && <div style={{ fontWeight: 700, color: th.accent, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             出貨：{o.target_date||o.targetDate || '未定'}
                             {ACTIVE.includes(o.status) && !shipDateOf(o) && (
@@ -2036,6 +2067,7 @@ export default function OrdersPage({ user }) {
                   if (nb > 0) cs.barrels = nb; else delete cs.barrels
                   updateData.cs = cs
                 }
+                if (o.status === 'packaging') updateData.cs = { ...(o.cs || {}), packedAt: now, packedBy: me } // 包材備妥：記實際按的時間（壓時間用）
                 if (o.status === 'invoicing') { // 打單出貨：兩個都要勾；記日期、誰、銷貨單號
                   if (!inv.told || !inv.slip) { setStatusErr('請先通知客人、打好銷貨單，兩個都勾了再按'); return }
                   const cs = { ...(o.cs || {}), custToldAt: statusDate, invoicedAt: statusDate, invoicedBy: me }
@@ -2045,7 +2077,7 @@ export default function OrdersPage({ user }) {
                 if (o.status === 'scheduled') { // 完成備貨：記日期、誰；實際數量跟訂單不一樣才記
                   const q = prepQty === '' ? null : Number(prepQty)
                   if (q != null && (!Number.isFinite(q) || q < 0)) { setStatusErr('實際數量請填 0 以上的數字（跟訂單一樣就空著）'); return }
-                  const cs = { ...(o.cs || {}), preparedAt: statusDate, preparedBy: me }
+                  const cs = { ...(o.cs || {}), preparedAt: statusDate, preparedBy: me, prepDoneAt: now } // prepDoneAt：實際按的時間（看有沒有 15:30 前）
                   if (q != null && (q !== Number(o.quantity) || isApprox(o))) cs.prepQty = q; else delete cs.prepQty // 原本是「約」的：填一樣也記（數量確定了）
                   if (prepNote.trim()) cs.prepNote = prepNote.trim(); else delete cs.prepNote
                   updateData.cs = cs
