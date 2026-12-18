@@ -258,3 +258,8 @@ window.addEventListener('message', async e => {
 - 起因：同事的頁面一直開著沒重新整理，舊版本不知道有「打單出貨」，完成備貨後直接存成 `prepared`（剝皮辣椒 order_1796972369881 已手動改回 `invoicing`）。
 - `App.jsx` 的 `useNewVersion()`：每 5 分鐘、切回分頁時抓 `/` 比對 `assets/index-*.js` 檔名，不一樣就在頂部列下出黃條（`.app-newver`），按了才重新整理。本機預覽設 `localStorage.fake-newver` 才會出現。
 - 只有同事載入過這一版之後才有效。
+
+### 預排分批卡（2026-12-18）
+- 預排客訂分頁：`clusterOf` 照到貨日（`arrKey`）排，同客戶群組內同品名 2 筆以上合成 `renderMultiCard`（`.op-multi`）：每批一列（✏️ 改、未成交），一個客服追蹤（`saveLog(o, grp)` 記到每一批），「確認訂單（N 批）」→ `openNext(o, grp)` → `statusModal.group`：每批都轉 `pending`，只套結帳方式／付款日，出貨日、到貨日、生產區間各批不動。
+- 新增表單：代工品有 `.op-last-batch`「客戶說 1 批」帶上一張同名單的箱數／袋數並勾約；加一批的數量 `onFocus` 全選。
+- `workday()`：新單、退回預排、記追蹤的預設下次追蹤日避開週末。群組標題單位改「袋」（`getPkgCount` 本來就是袋數）。

@@ -103,6 +103,10 @@ export const isApprox = o => !!o?.cs?.qtyApprox
 // 同一個客戶（"-" 前面的母客戶）同一天出貨＝同一批；不管單子走到哪一關都一起算
 const parentOf = o => { const n = o.customer_name || o.customerName || '未知客戶'; return n.includes('-') ? n.split('-')[0] : n }
 const batchKey = o => `${parentOf(o)}|${shipDateOf(o)}`
+// 追蹤日遇到週六、週日就跳到週一
+const workday = iso => { const w = parseIso(iso)?.getDay(); return w === 6 ? addDays(iso, 2) : w === 0 ? addDays(iso, 1) : iso }
+// 預排卡片照到貨日排（沒到貨日看出貨日，都沒有排最後）
+const arrKey = o => toIso(o.cs?.arrive || '') || shipDateOf(o) || '9999'
 
 // ── 併櫃：出貨日＝併櫃日前 2 個工作天（避開週末、國定假日）。例：11/10（二）併櫃 → 11/6（五）出貨 ──
 // 國定假日＝政府行政機關辦公日曆表上，週一～週五放假的日子（每年要補下一年）
@@ -594,18 +598,24 @@ export default function OrdersPage({ user }) {
   }
 
   // ── 預排客訂：記一筆追蹤／確認／未成交 ──
-  const openLog = o => { setLogFor(logFor === o.id ? null : o.id); setLogDraft({ note: '', next: addDays(todayIso(), 2) }) }
-  const saveLog = async o => {
+  const openLog = o => { setLogFor(logFor === o.id ? null : o.id); setLogDraft({ note: '', next: workday(addDays(todayIso(), 2)) }) }
+  const saveLog = async (o, grp) => { // grp：分批卡（同品項好幾批）一次記到每一批
     const note = logDraft.note.trim()
     if (!note) { showToast('請寫這次聯絡的結果'); return }
     const now = new Date().toISOString()
-    const prev = o.cs || {}
-    const cs = { ...prev, receivedAt: prev.receivedAt || o.created_at, owner: prev.owner || me, next: logDraft.next || '', logs: [...(prev.logs || []), { at: now, by: me, note, next: logDraft.next || '' }] }
-    setOrders(list => list.map(x => (x.id === o.id ? { ...x, cs } : x)))
+    const targets = grp && grp.length > 1 ? grp : [o]
+    const csOf = x => { const prev = x.cs || {}; return { ...prev, receivedAt: prev.receivedAt || x.created_at, owner: prev.owner || me, next: logDraft.next || '', logs: [...(prev.logs || []), { at: now, by: me, note, next: logDraft.next || '' }] } }
+    const upd = Object.fromEntries(targets.map(x => [x.id, csOf(x)]))
+    setOrders(list => list.map(x => (upd[x.id] ? { ...x, cs: upd[x.id] } : x)))
     setLogFor(null)
-    const { error, missing } = await updateOrder(o.id, { cs, updated_at: now }, '追蹤紀錄沒存到：')
-    if (error) { alert('追蹤紀錄沒存到：' + error.message); fetchOrders() }
-    else if (!missing.length) showToast('已記錄追蹤 ✅')
+    let err = null, miss = false
+    for (const x of targets) {
+      const { error, missing } = await updateOrder(x.id, { cs: upd[x.id], updated_at: now }, '追蹤紀錄沒存到：')
+      if (error) { err = error; break }
+      if (missing.length) miss = true
+    }
+    if (err) { alert('追蹤紀錄沒存到：' + err.message); fetchOrders() }
+    else if (!miss) showToast(targets.length > 1 ? `已記錄追蹤（${targets.length} 批）✅` : '已記錄追蹤 ✅')
     else fetchOrders()
   }
   const confirmLost = async () => {
@@ -712,7 +722,7 @@ export default function OrdersPage({ user }) {
         updated_at: now
       }
       if (!existingOrder) { // 新單：負責人＝接單的人，明天追蹤（之後在卡片「＋ 記一筆追蹤」改）
-        const next = addDays(todayIso(), 1)
+        const next = workday(addDays(todayIso(), 1))
         row.cs = direct // 客戶已確定：直接算確認（不用追蹤）；direct 標記：不算進「平均確認天數」
           ? { receivedAt: now, owner: me, next: '', confirmedAt: now, confirmedBy: me, direct: true, logs: [{ at: now, by: me, note: '接單（客戶已確定）', next: '', kind: 'new' }] }
           : { receivedAt: now, owner: me, next, logs: [{ at: now, by: me, note: '接單', next, kind: 'new' }] }
@@ -765,7 +775,7 @@ export default function OrdersPage({ user }) {
     const data = { status: STATES[next], updated_at: new Date().toISOString() }
     if (STATES[next] === 'preorder') { // 退回預排：拿掉確認紀錄，明天再追蹤
       const { confirmedAt, confirmedBy, ...cs } = order.cs || {}
-      data.cs = { ...cs, receivedAt: cs.receivedAt || order.created_at, next: addDays(todayIso(), 1) }
+      data.cs = { ...cs, receivedAt: cs.receivedAt || order.created_at, next: workday(addDays(todayIso(), 1)) }
     }
     const { error } = await updateOrder(order.id, data, '狀態已更新，但')
     if (error) { alert('狀態更新失敗：' + error.message); return }
@@ -924,14 +934,14 @@ export default function OrdersPage({ user }) {
   const anomalies = useMemo(() => orderAnomalies(orders, todayStr, afterCut), [orders, todayStr, afterCut])
 
   // 推進到下一關（各分頁卡片與異常狀態共用）
-  const openNext = o => {
+  const openNext = (o, grp) => { // grp：預排的分批卡，一次確認好幾批
     setStatusErr('')
     const idx = STATES.indexOf(o.status)
     if (idx < 0 || o.status === 'shipped') return
     if (o.status === 'preorder') { // 確認訂單：帶入付款日、併櫃、預計出貨日；代工（或已有區間、大概時間）的生產區間直接打開
       setShipSt(shipStOf(o))
       const w = prodWinOf(o)
-      setConfWin({ from: w?.from || '', to: w?.to || '', open: !!(w || prodHintOf(o) || isOemOrder(o, itemSpecs)) })
+      setConfWin({ from: w?.from || '', to: w?.to || '', open: !grp && !!(w || prodHintOf(o) || isOemOrder(o, itemSpecs)) })
     }
     else if (o.status === 'pending') { // 排入行程：已經填過排程生產日就帶入；有客戶指定區間就先帶區間第一天；桶數自動算（可以改）
       setStatusDate(toIso(o.scheduled_date || o.scheduledDate) || prodWinOf(o)?.from || formatDate(new Date()))
@@ -940,7 +950,7 @@ export default function OrdersPage({ user }) {
     else setStatusDate(formatDate(new Date()))
     if (o.status === 'invoicing') setInv({ told: !!o.cs?.custToldAt, slip: !!o.cs?.invoicedAt, no: o.cs?.invoiceNo || '' })
     if (o.status === 'scheduled') { setPrepQty(String(o.cs?.prepQty ?? o.quantity ?? '')); setPrepNote(o.cs?.prepNote || '') } // 先帶訂單數量，不一樣再改
-    setStatusModal({ order: o, nextStatus: STATES[idx + 1], label: NEXT_ACTION[o.status] })
+    setStatusModal({ order: o, nextStatus: STATES[idx + 1], label: NEXT_ACTION[o.status], group: o.status === 'preorder' && grp && grp.length > 1 ? grp : null })
   }
   // ── 出貨安排（確認訂單、🚚 定出貨日共用）：付款日 → 交期、併櫃、出貨日 ──
   // 初始值：這張單的付款日、併櫃、出貨日（沒併櫃的話用同客戶同出貨日的單的併櫃）
@@ -1293,7 +1303,7 @@ export default function OrdersPage({ user }) {
   // 異常狀態分頁內容（用函式呼叫，不寫成元件，避免重建）
   // ── 預排客訂（客戶服務科）──
   // 每張單的客服追蹤框：接單日、負責人、下次追蹤（逾期／今天）、最近紀錄、記一筆追蹤、全部紀錄
-  const renderCsBox = o => {
+  const renderCsBox = (o, grp) => {
     const s = csState(o, todayStr)
     const last = s.logs[s.logs.length - 1]
     const ago = s.received ? dayDiff(s.received, todayStr) : null
@@ -1350,7 +1360,7 @@ export default function OrdersPage({ user }) {
               {chip('明天', addDays(todayStr, 1))}{chip('後天', addDays(todayStr, 2))}{chip('3 天後', addDays(todayStr, 3))}{chip('下週一', nextMon)}
             </div>
             <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-              <button onClick={() => saveLog(o)} style={{ flex: 1, background: '#0e7490', color: '#fff', border: 'none', borderRadius: 8, padding: '7px 0', fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}>存追蹤紀錄</button>
+              <button onClick={() => saveLog(o, grp)} style={{ flex: 1, background: '#0e7490', color: '#fff', border: 'none', borderRadius: 8, padding: '7px 0', fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}>存追蹤紀錄</button>
               <button onClick={() => setLogFor(null)} style={{ background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 8, padding: '7px 12px', fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit' }}>取消</button>
             </div>
           </div>
@@ -1510,6 +1520,62 @@ export default function OrdersPage({ user }) {
       )}
     </div>
   )
+
+  // ── 預排客訂：照到貨日排；同一個品項好幾批合成一張「分批卡」（一個追蹤、一次確認） ──
+  const clusterOf = list => {
+    if (activeTab !== 'preorder') return list.map(o => ({ o }))
+    const m = new Map()
+    ;[...list].sort((a, b) => arrKey(a).localeCompare(arrKey(b)) || String(a.created_at || '').localeCompare(String(b.created_at || '')))
+      .forEach(o => { const k = o.item_name || o.itemName || ''; m.set(k, [...(m.get(k) || []), o]) })
+    return [...m.values()].map(g => (g.length > 1 ? { multi: true, list: g } : { o: g[0] }))
+  }
+  const renderMultiCard = (list, th) => {
+    const o = list[0], pk = { ...EMPTY_PACK, ...(o.pack || {}) }
+    const ap = list.some(isApprox) ? '約 ' : ''
+    const tq = list.reduce((s, x) => s + (Number(x.quantity) || 0), 0), tb = list.reduce((s, x) => s + getBoxCount(x), 0)
+    const sBtn = { background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, cursor: 'pointer', padding: '3px 8px', fontSize: 12, color: '#475569', fontFamily: 'inherit', whiteSpace: 'nowrap' }
+    return (
+      <div key={`m-${o.id}`} className="op-multi" style={{ padding: 16, borderBottom: '1px solid #f8fafc' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8, gap: 8 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 18, fontWeight: 900, color: th.accent, marginBottom: 4 }}>{o.item_name || o.itemName}</div>
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, background: '#f1f5f9', color: '#64748b', padding: '2px 8px', borderRadius: 6 }}>{o.weight_per_bag || 5250}g/袋</span>
+              {pk.oem && <span style={{ fontSize: 12, background: '#fef3c7', color: '#92400e', padding: '2px 8px', borderRadius: 6, fontWeight: 800 }}>🏭 代工品</span>}
+              {(o.box_type || o.boxType) && <span style={{ fontSize: 12, background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: 6, fontWeight: 700 }}>{o.box_type || o.boxType}</span>}
+              {pk.inner && <span style={{ fontSize: 12, background: '#f5f3ff', color: '#6d28d9', padding: '2px 8px', borderRadius: 6, fontWeight: 700 }}>🛍 {innerTxt(pk)}</span>}
+            </div>
+          </div>
+          <div style={{ textAlign: 'right' }}>
+            <div className="op-multi-total" style={{ fontSize: 22, fontWeight: 900, color: '#1e293b' }}>{ap && <span style={{ fontSize: 14, color: '#b45309' }}>約 </span>}{tq} <span style={{ fontSize: 13, color: '#94a3b8' }}>袋</span></div>
+            {tb > 0 && <div style={{ fontSize: 12, color: '#059669', fontWeight: 700 }}>📦 {ap}{tb} 箱</div>}
+            <div style={{ fontSize: 12, fontWeight: 800, color: th.accent }}>共 {list.length} 批</div>
+          </div>
+        </div>
+        <div className="op-multi-rows" style={{ border: `1px solid ${th.border}`, borderRadius: 12, marginBottom: 8, overflow: 'hidden' }}>
+          {list.map((x, i) => {
+            const ar = toIso(x.cs?.arrive || ''), td = shipDateOf(x), bx = getBoxCount(x)
+            return (
+              <div key={x.id} className="op-multi-row" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderTop: i ? '1px dashed #e2e8f0' : 'none', fontSize: 14, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 800, color: th.accent, minWidth: 44 }}>第 {i + 1} 批</span>
+                <span style={{ fontWeight: 800, color: '#166534', minWidth: 96 }}>{ar ? `📦 ${mdw(ar)} 到` : td ? `🚚 ${mdw(td)} 出貨` : '到貨日未定'}</span>
+                <span style={{ flex: 1, color: '#334155' }}>{isApprox(x) ? '約 ' : ''}{x.quantity} 袋{bx > 0 ? ` · ${bx} 箱` : ''}</span>
+                <button onClick={() => openEditForm(x)} aria-label={`改第 ${i + 1} 批`} style={sBtn}>✏️ 改</button>
+                <button onClick={() => setLostModal({ order: x, reason: '', note: '' })} aria-label={`第 ${i + 1} 批未成交`} style={{ ...sBtn, color: '#64748b' }}>未成交</button>
+              </div>
+            )
+          })}
+        </div>
+        {renderCsBox(o, list)}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, paddingTop: 8, borderTop: '1px dashed #f1f5f9' }}>
+          <span style={{ fontSize: 12, color: '#94a3b8' }}>只確認其中幾批：先把不要的按「未成交」，或按「✏️ 改」</span>
+          <button onClick={() => openNext(o, list)} className="op-multi-confirm" style={{ background: th.header, color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', padding: '6px 14px', fontWeight: 700, fontSize: 14, whiteSpace: 'nowrap', fontFamily: 'inherit' }}>
+            確認訂單（{list.length} 批）›
+          </button>
+        </div>
+      </div>
+    )
+  }
 
   const renderAnomaly = () => {
     const match = o => !kw || (o.item_name || o.itemName || '').includes(kw) || (o.customer_name || o.customerName || '').includes(kw)
@@ -1693,7 +1759,7 @@ export default function OrdersPage({ user }) {
                     <span style={{ fontSize: 12, fontWeight: 800, color: '#fff', background: 'rgba(255,255,255,.22)', borderRadius: 10, padding: '1px 8px' }}>{group.td ? `${mdw(group.td)} 出貨` : '出貨日未定'}</span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="op-batch-total" style={{ fontSize: 13, color: 'rgba(255,255,255,.92)', fontWeight: 700 }}>共{batch.length}筆・{bAct.some(isApprox) ? '約' : ''}{bPkg}包{bBox > 0 ? `・${bAct.some(isApprox) ? '約' : ''}${bBox}箱` : ''}</span>
+                    <span className="op-batch-total" style={{ fontSize: 13, color: 'rgba(255,255,255,.92)', fontWeight: 700 }}>共{batch.length}筆・{bAct.some(isApprox) ? '約' : ''}{bPkg}袋{bBox > 0 ? `・${bAct.some(isApprox) ? '約' : ''}${bBox}箱` : ''}</span>
                   </div>
                 </div>
                 {(others.length > 0 || bm || ba || multiArr) && (
@@ -1729,13 +1795,13 @@ export default function OrdersPage({ user }) {
                         {(() => {
                           const subPkg = list.map(actualOf).reduce((s,o) => s + getPkgCount(o), 0)
                           const subBox2 = list.map(actualOf).reduce((s,o) => s + getBoxCount(o), 0)
-                          return <span style={{ fontSize: 12, fontWeight: 700, color: th.accent }}>{subPkg}包{subBox2 > 0 ? `・${subBox2}箱` : ''}</span>
+                          return <span style={{ fontSize: 12, fontWeight: 700, color: th.accent }}>{subPkg}袋{subBox2 > 0 ? `・${subBox2}箱` : ''}</span>
                         })()}
                         <span style={{ fontSize: 12, background: '#f1f5f9', color: '#64748b', padding: '2px 8px', borderRadius: 10, fontWeight: 700 }}>{list[0]?.logistics || '物流未定'}</span>
                       </div>
                     </div>
                   )}
-                {list.map(o => {
+                {clusterOf(list).map(c => c.multi ? renderMultiCard(c.list, th) : (o => {
                   const ipb = Math.round(Number(o.items_per_box||o.itemsPerBox)) || 0
                   let boxDisplay = ''
                   if (ipb > 0) { const boxes = Math.floor(Number(o.quantity) / ipb), rem = Number(o.quantity) % ipb; boxDisplay = `${boxes}箱${rem > 0 ? ` + ${rem}袋` : ''}` }
@@ -1876,7 +1942,7 @@ export default function OrdersPage({ user }) {
                       </div>
                     </div>
                   )
-                })}
+                })(c.o))}
                 </div>
                 ))}
                 {/* 總計列 */}
@@ -1975,7 +2041,9 @@ export default function OrdersPage({ user }) {
           <div style={{ background: '#fff', width: '100%', maxWidth: statusModal.order.status === 'preorder' ? 400 : 320, borderRadius: 24, padding: 24, maxHeight: '92vh', overflowY: 'auto' }}>
             <h2 style={{ fontSize: 16, fontWeight: 900, marginBottom: 6 }}>{statusModal.label}</h2>
             <div style={{ fontSize: 13, color: '#64748b', marginBottom: 16 }}>
-              {statusModal.order.customer_name || statusModal.order.customerName} ・ {statusModal.order.item_name || statusModal.order.itemName} ・ <b style={{ color: '#334155' }}>{isApprox(statusModal.order) ? '約 ' : ''}{statusModal.order.quantity} 袋</b>
+              {statusModal.order.customer_name || statusModal.order.customerName} ・ {statusModal.order.item_name || statusModal.order.itemName} ・ <b style={{ color: '#334155' }}>{statusModal.group
+                ? `${statusModal.group.length} 批・${statusModal.group.some(isApprox) ? '約 ' : ''}${statusModal.group.reduce((s, x) => s + (Number(x.quantity) || 0), 0)} 袋`
+                : `${isApprox(statusModal.order) ? '約 ' : ''}${statusModal.order.quantity} 袋`}</b>
             </div>
             {STAGE[statusModal.order.status]?.note && (
               <div style={{ fontSize: 14, color: mth.accent, background: mth.bg, borderRadius: 12, padding: '10px 12px', marginBottom: 16, lineHeight: 1.6 }}>
@@ -1990,9 +2058,16 @@ export default function OrdersPage({ user }) {
               </div>
             )}
             {statusModal.order.status === 'preorder' && <>
-              {renderConfWin(statusModal.order)}
-              {renderShipDate(shipSt, setShipP, false, parentOf(statusModal.order))}
-              {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
+              {statusModal.group ? (
+                <div className="op-group-confirm" style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 12, padding: '8px 12px', marginBottom: 12, fontSize: 13, color: '#166534', lineHeight: 1.7 }}>
+                  {statusModal.group.map((x, i) => { const ar = toIso(x.cs?.arrive || ''); return <div key={x.id}>第 {i + 1} 批：{ar ? `${mdw(ar)} 到` : '到貨日未定'}・{isApprox(x) ? '約 ' : ''}{x.quantity} 袋</div> })}
+                  <div style={{ color: '#64748b', fontSize: 12, marginTop: 4 }}>每批的出貨日不一樣：排好生產後，到卡片上按「🚚 定出貨日」。</div>
+                </div>
+              ) : <>
+                {renderConfWin(statusModal.order)}
+                {renderShipDate(shipSt, setShipP, false, parentOf(statusModal.order))}
+                {renderMerge(shipSt.merge, p => setShipP({ merge: p }), shipSt.ship, false)}
+              </>}
               {renderPay(shipSt, setShipP, statusModal.order.customer_name || statusModal.order.customerName)}
               {statusErr && <div style={{ color: '#dc2626', fontSize: 13, fontWeight: 700, margin: '-4px 0 12px' }}>{statusErr}</div>}
             </>}
@@ -2060,6 +2135,19 @@ export default function OrdersPage({ user }) {
               <button onClick={() => setStatusModal(null)} style={{ flex: 1, padding: '11px', background: '#f1f5f9', border: 'none', borderRadius: 12, fontWeight: 700, color: '#64748b', cursor: 'pointer' }}>取消</button>
               <button onClick={async () => {
                 const o = statusModal.order, now = new Date().toISOString()
+                if (o.status === 'preorder' && statusModal.group) { // 分批卡：每一批都確認（出貨日、到貨日、生產區間各批自己的不動；結帳方式、付款日一起）
+                  const g = statusModal.group, cust = o.customer_name || o.customerName
+                  const tEff = shipSt.terms || termsOf(cust)
+                  for (const x of g) {
+                    const cs = { ...(x.cs || {}), receivedAt: x.cs?.receivedAt || x.created_at, owner: x.cs?.owner || me, confirmedAt: now, confirmedBy: me, next: '' }
+                    if (shipSt.payDate) { cs.payDate = shipSt.payDate; cs.leadDays = Number(shipSt.leadDays) || LEAD_DAYS; cs.due = dueOf(shipSt) }
+                    if (tEff) cs.terms = tEff
+                    const { error } = await updateOrder(x.id, { status: 'pending', cs, updated_at: now }, '狀態已更新，但')
+                    if (error) { alert('狀態更新失敗：' + error.message); fetchOrders(); return }
+                  }
+                  rememberTerms(cust, tEff, shipSt.termsSave)
+                  fetchOrders(); showToast(`已確認訂單 ${g.length} 批 ✅ 出貨日等排好生產再定`); setStatusModal(null); return
+                }
                 const updateData = { status: statusModal.nextStatus, updated_at: now }
                 if (o.status === 'pending') {
                   updateData.scheduled_date = statusDate
@@ -2107,7 +2195,7 @@ export default function OrdersPage({ user }) {
                 fetchOrders()
                 showToast(o.status === 'preorder' && !updateData.target_date ? '已確認訂單 ✅ 出貨日等排好生產再定（卡片上按「🚚 定出貨日」）' : `${statusModal.label} ✅`)
                 setStatusModal(null)
-              }} style={{ flex: 2, padding: '11px', background: mth.header, color: '#fff', border: 'none', borderRadius: 12, fontWeight: 900, cursor: 'pointer' }}>{modalLeft?.left.length ? '仍要確認' : '確認'} {statusModal.label}</button>
+              }} style={{ flex: 2, padding: '11px', background: mth.header, color: '#fff', border: 'none', borderRadius: 12, fontWeight: 900, cursor: 'pointer' }}>{modalLeft?.left.length ? '仍要確認 ' : statusModal.label.startsWith('確認') ? '' : '確認 '}{statusModal.label}{statusModal.group ? `（${statusModal.group.length} 批）` : ''}</button>
             </div>
           </div>
         </div>
@@ -2353,9 +2441,26 @@ export default function OrdersPage({ user }) {
                       袋
                     </div>
                   </div>
+                  {(() => { // 代工品：客戶講「幾批」→ 帶上次這個品項一批的量（約）
+                    if (editingOrderId || !formOem) return null
+                    const name = String(formData.item_name || '').trim()
+                    const last = orders.filter(x => (x.item_name || x.itemName) === name && x.status !== LOST && Number(x.quantity) > 0)
+                      .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))[0]
+                    if (!last) return null
+                    const lb = Number(last.box_count) || 0, useBox = lb > 0 && perBoxNow > 0
+                    return (
+                      <button type="button" className="op-last-batch" onClick={() => {
+                        if (useBox) { setUseBoxCalc(true); setBoxCountInput(String(lb)) } else { setUseBoxCalc(false); setFormData(p => ({ ...p, quantity: String(last.quantity) })) }
+                        setFormData(p => ({ ...p, qtyApprox: true }))
+                      }} title={`上次：${mdOf(isoOf(new Date(last.created_at)))} 接的單`}
+                        style={{ width: '100%', marginBottom: 8, background: '#f5f3ff', border: '1px solid #c4b5fd', color: '#5b21b6', borderRadius: 10, padding: '7px 10px', fontSize: 14, fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}>
+                        客戶說「1 批」：按這裡帶上次的量 → 約 {useBox ? `${lb} 箱（${lb * perBoxNow} 袋）` : `${last.quantity} 袋`}
+                      </button>
+                    )
+                  })()}
                   {boxMode ? (
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', gap: 6, alignItems: 'center' }}>
-                      <input type="number" min="0" value={boxCountInput} onChange={e => setBoxCountInput(e.target.value)} placeholder="箱數" aria-label="箱數"
+                      <input type="number" min="0" value={boxCountInput} onChange={e => setBoxCountInput(e.target.value)} onFocus={e => e.target.select()} placeholder="箱數" aria-label="箱數"
                         style={{ ...inp, padding: '10px', fontSize: 18, fontWeight: 900, textAlign: 'center' }} />
                       <span style={{ color: '#94a3b8', fontSize: 13, textAlign: 'center', whiteSpace: 'nowrap' }}>箱 × {perBoxNow} 袋 =</span>
                       <div className="op-qty-total" style={{ background: '#ecfdf5', borderRadius: 10, padding: '10px', fontSize: 18, fontWeight: 900, textAlign: 'center', color: '#059669' }}>{calcedQty || '?'} 袋</div>
@@ -2414,7 +2519,7 @@ export default function OrdersPage({ user }) {
                         <span key={`l${i}`} style={{ fontSize: 13, fontWeight: 800, color: '#166534' }}>第 {i + 2} 批</span>,
                         <input key={`d${i}`} type="date" value={b.arrive} onChange={e => setB(i, { arrive: e.target.value })} aria-label={`第 ${i + 2} 批到貨日`} style={dIn} />,
                         <span key={`q${i}`} style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-                          <input type="number" min="0" value={b.qty} onChange={e => setB(i, { qty: e.target.value })} aria-label={`第 ${i + 2} 批${boxMode ? '箱數' : '袋數'}`} style={{ ...dIn, padding: '8px 4px', textAlign: 'center' }} />
+                          <input type="number" min="0" value={b.qty} onChange={e => setB(i, { qty: e.target.value })} onFocus={e => e.target.select()} aria-label={`第 ${i + 2} 批${boxMode ? '箱數' : '袋數'}`} style={{ ...dIn, padding: '8px 4px', textAlign: 'center' }} />
                           <span style={{ fontSize: 12, color: '#166534' }}>{unit}</span>
                         </span>,
                         <button key={`x${i}`} type="button" onClick={() => setFormData(p => ({ ...p, batches: (p.batches || []).filter((_, j) => j !== i) }))} aria-label={`刪除第 ${i + 2} 批`}
