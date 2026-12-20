@@ -9,6 +9,16 @@ import { orderAnomalies, useDeadlineClock, PREP_CUTOFF, shipDateOf, isOemOrder, 
 // 每日庫存 ＝ 前一天庫存 − 每日預估銷售量（含節日加乘）− 當天已確定銷售量 ＋ 當天入庫量
 
 const DAYS = 90 // 預估天數（Excel 約 86 天）
+
+// Google 日曆「生產排程科」（私人日曆：嵌入後只有登入有權限的 Google 帳號才看得到）＋台灣假日
+const GCAL_ID = '2a62911ce3f514b1d211866f29e0896ea67493f2657f64bd4f33606d92f73028@group.calendar.google.com'
+const GCAL_HOLIDAY = 'zh-tw.taiwan#holiday@group.v.calendar.google.com'
+const GCAL_EMBED = 'https://calendar.google.com/calendar/embed?' + new URLSearchParams([
+  ['ctz', 'Asia/Taipei'], ['hl', 'zh_TW'], ['mode', 'MONTH'], ['wkst', '2'],
+  ['showPrint', '0'], ['showCalendars', '0'], ['showTz', '0'], ['showTitle', '0'],
+  ['src', GCAL_ID], ['color', '#039BE5'], ['src', GCAL_HOLIDAY], ['color', '#D50000'],
+]).toString()
+const GCAL_OPEN = 'https://calendar.google.com/calendar/r?cid=' + encodeURIComponent(GCAL_ID)
 const SP = { '紅燒':'剝皮（共用根菜）','藥膳':'原味（同批）','珍菇':'新鮮（同日）','香羹':'黃金（相近）','猴菇':'泡菜（同日）','油飯':'素花（間隙）' }
 const ITEM_VEG = { '黃金':'玉米','泡菜':'高麗菜','素花':'花椰菜','新鮮':'青江菜','酸白':'高麗菜','原味':'大白菜' }
 
@@ -1349,6 +1359,18 @@ export default function SchedulePage() {
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      {/* Google 日曆「生產排程科」（嵌入；要用有權限的 Google 帳號登入才看得到） */}
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <span>📅 生產日曆 <span style={{ fontSize: 13, color: '#94a3b8', fontWeight: 400 }}>Google 日曆「生產排程科」＋台灣假日 · 只能看，要改請改上面的排程</span></span>
+          <a className="btn btn-sm" href={GCAL_OPEN} target="_blank" rel="noreferrer" aria-label="在 Google 日曆開啟生產排程科">在 Google 日曆開啟 ↗</a>
+        </div>
+        <iframe title="生產排程科 Google 日曆" src={GCAL_EMBED} style={{ width: '100%', height: 620, border: '1px solid #e2e8f0', borderRadius: 8, background: '#fff' }} loading="lazy" />
+        <div style={{ fontSize: 12, color: '#64748b', marginTop: 6, lineHeight: 1.8 }}>
+          看不到或顯示「沒有權限」：這台電腦的瀏覽器要先登入能看「生產排程科」日曆的 Google 帳號（gmail.com 登入一次就好），再按 F5。還是不行就按右上「在 Google 日曆開啟」。
         </div>
       </div>
 
