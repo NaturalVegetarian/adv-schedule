@@ -10,15 +10,28 @@ import { orderAnomalies, useDeadlineClock, PREP_CUTOFF, shipDateOf, isOemOrder, 
 
 const DAYS = 90 // 預估天數（Excel 約 86 天）
 
-// Google 日曆「生產排程科」（私人日曆：嵌入後只有登入有權限的 Google 帳號才看得到）＋台灣假日
+// Google 日曆（私人日曆：嵌入後只有登入有權限的 Google 帳號才看得到）。
+// 上方開關選要看哪幾本，每台電腦記在 localStorage；預設只開生產排程科＋台灣假日（沒權限的日曆開了會出現黃條）
 const GCAL_ID = '2a62911ce3f514b1d211866f29e0896ea67493f2657f64bd4f33606d92f73028@group.calendar.google.com'
-const GCAL_HOLIDAY = 'zh-tw.taiwan#holiday@group.v.calendar.google.com'
-const GCAL_EMBED = 'https://calendar.google.com/calendar/embed?' + new URLSearchParams([
+const GCALS = [ // color 只能用 Google 嵌入日曆認得的顏色
+  { key: 'prod',    name: '生產排程科',       color: '#039BE5', on: true,  id: GCAL_ID },
+  { key: 'holiday', name: '台灣假日',         color: '#D50000', on: true,  id: 'zh-tw.taiwan#holiday@group.v.calendar.google.com' },
+  { key: 'plan',    name: '生產計劃科',       color: '#0B8043', on: false, id: '54b0dcf5dd74fb51d72425b096077c061699c0f2e20831d5bfb305eeffaac329@group.calendar.google.com' },
+  { key: 'ship',    name: '銷貨科-預定出貨', color: '#EF6C00', on: false, id: '4b938f9985e5f6df79fea3ca4937a9e07bb8de66e4f47340b801aef18bed4189@group.calendar.google.com' },
+  { key: 'buy',     name: '採購科',           color: '#8E24AA', on: false, id: 'fab4d9a13b464b430a31b5f6c02497b8bcf20329403cad675b5f03977a1f10ba@group.calendar.google.com' },
+  { key: 'hr',      name: '人事資料科',       color: '#616161', on: false, id: '6c3623d6c17ab8b667888d81a72acc129a3ab0713715723dfb3fec313df0b57a@group.calendar.google.com' },
+]
+const GCAL_LS = 'adv-gcal-on'
+const gcalEmbed = keys => 'https://calendar.google.com/calendar/embed?' + new URLSearchParams([
   ['ctz', 'Asia/Taipei'], ['hl', 'zh_TW'], ['mode', 'MONTH'], ['wkst', '2'],
   ['showPrint', '0'], ['showCalendars', '0'], ['showTz', '0'], ['showTitle', '0'],
-  ['src', GCAL_ID], ['color', '#039BE5'], ['src', GCAL_HOLIDAY], ['color', '#D50000'],
+  ...GCALS.filter(c => keys.includes(c.key)).flatMap(c => [['src', c.id], ['color', c.color]]),
 ]).toString()
 const GCAL_OPEN = 'https://calendar.google.com/calendar/r?cid=' + encodeURIComponent(GCAL_ID)
+const loadGcalOn = () => {
+  try { const v = JSON.parse(localStorage.getItem(GCAL_LS)); if (Array.isArray(v)) return v.filter(k => GCALS.some(c => c.key === k)) } catch { /* 用預設 */ }
+  return GCALS.filter(c => c.on).map(c => c.key)
+}
 const SP = { '紅燒':'剝皮（共用根菜）','藥膳':'原味（同批）','珍菇':'新鮮（同日）','香羹':'黃金（相近）','猴菇':'泡菜（同日）','油飯':'素花（間隙）' }
 const ITEM_VEG = { '黃金':'玉米','泡菜':'高麗菜','素花':'花椰菜','新鮮':'青江菜','酸白':'高麗菜','原味':'大白菜' }
 
@@ -181,6 +194,7 @@ export default function SchedulePage() {
   const [vegData, setVegData] = useState(INIT_VEG)
   const [extraRules, setExtraRules] = useState('')
   const [aiText, setAiText] = useState('')
+  const [gcalOn, setGcalOn] = useState(loadGcalOn) // 生產日曆要顯示哪幾本（這台電腦記住）
   const [aiLoading, setAiLoading] = useState(false)
   const [bi, setBi] = useState(DEFAULT_BI)
   const [showSettings, setShowSettings] = useState(false)
@@ -1365,12 +1379,28 @@ export default function SchedulePage() {
       {/* Google 日曆「生產排程科」（嵌入；要用有權限的 Google 帳號登入才看得到） */}
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <span>📅 生產日曆 <span style={{ fontSize: 13, color: '#94a3b8', fontWeight: 400 }}>Google 日曆「生產排程科」＋台灣假日 · 只能看，要改請改上面的排程</span></span>
+          <span>📅 生產日曆 <span style={{ fontSize: 13, color: '#94a3b8', fontWeight: 400 }}>Google 日曆 · 只能看，要改請改上面的排程</span></span>
           <a className="btn btn-sm" href={GCAL_OPEN} target="_blank" rel="noreferrer" aria-label="在 Google 日曆開啟生產排程科">在 Google 日曆開啟 ↗</a>
         </div>
-        <iframe title="生產排程科 Google 日曆" src={GCAL_EMBED} style={{ width: '100%', height: 620, border: '1px solid #e2e8f0', borderRadius: 8, background: '#fff' }} loading="lazy" />
+        <div role="group" aria-label="要顯示哪些日曆" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8, alignItems: 'center' }}>
+          <span style={{ fontSize: 13, color: '#64748b' }}>顯示：</span>
+          {GCALS.map(c => {
+            const on = gcalOn.includes(c.key)
+            return (
+              <label key={c.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13, padding: '3px 10px', borderRadius: 999, cursor: 'pointer', userSelect: 'none',
+                border: `1px solid ${on ? c.color : '#e2e8f0'}`, background: on ? c.color + '14' : '#fff', color: on ? '#1e293b' : '#94a3b8' }}>
+                <input type="checkbox" checked={on} aria-label={`顯示${c.name}日曆`} style={{ accentColor: c.color, margin: 0 }}
+                  onChange={() => setGcalOn(v => { const n = on ? v.filter(k => k !== c.key) : [...v, c.key]; try { localStorage.setItem(GCAL_LS, JSON.stringify(n)) } catch { /* 存不了就算了 */ } return n })} />
+                <i aria-hidden="true" style={{ width: 9, height: 9, borderRadius: 3, background: c.color }} />{c.name}
+              </label>
+            )
+          })}
+        </div>
+        {gcalOn.length
+          ? <iframe title="Google 日曆" src={gcalEmbed(gcalOn)} style={{ width: '100%', height: 620, border: '1px solid #e2e8f0', borderRadius: 8, background: '#fff' }} loading="lazy" />
+          : <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8', fontSize: 14, border: '1px dashed #e2e8f0', borderRadius: 8 }}>上面勾一本日曆就會顯示</div>}
         <div style={{ fontSize: 12, color: '#64748b', marginTop: 6, lineHeight: 1.8 }}>
-          看不到或顯示「沒有權限」：這台電腦的瀏覽器要先登入能看「生產排程科」日曆的 Google 帳號（gmail.com 登入一次就好），再按 F5。還是不行就按右上「在 Google 日曆開啟」。
+          勾選的日曆這台電腦會記住。出現黃色「沒有權限」：表示勾了這個 Google 帳號看不到的日曆（把它取消勾選就好），或這台電腦的瀏覽器還沒登入 Google（gmail.com 登入一次，再按 F5）。
         </div>
       </div>
 
